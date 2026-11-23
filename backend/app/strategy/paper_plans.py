@@ -361,6 +361,105 @@ def _plan_adj(plan: dict, ctx: dict) -> dict:
     )
 
 
+def _buy_detail(
+    plan: dict,
+    px: float,
+    qty: int,
+    base: int,
+    info: dict,
+    mode: str,
+    low,
+    high,
+    ctx: dict,
+    sizing_why: str | None = None,
+) -> dict:
+    """买入决策依据快照 (v0.3.60, 用户 m36301「买入的理由」)。
+
+    只放「看得出为什么」的字段, 不放派生汇总: 前端按需渲染, CSV 也能直接读。
+    全部值为 JSON 友好类型 (float/int/str/None), 不塞 dict/list 嵌套。
+    """
+    state = ctx.get("state") if isinstance(ctx, dict) else None
+    return {
+        "kind": "plan_buy",
+        "plan_id": plan.get("id"),
+        "reason": f"进入计划买入区间并触发建仓 ({_mode_phrase(mode)})",
+        "entry_mode": mode,
+        "trigger": _mode_phrase(mode),
+        "zone": (
+            f"{float(low):.2f}~{float(high):.2f}"
+            if low is not None and high is not None
+            else None
+        ),
+        "px": round(float(px), 4),
+        "qty": int(qty),
+        "qty_planned": int(base),
+        "coefficient": round(float((info or {}).get("adj") or 1.0), 4),
+        "coefficient_reason": str((info or {}).get("reason") or ""),
+        "sizing_note": str(sizing_why or "") or None,
+        "stop": plan.get("stop"),
+        "target1": plan.get("target1"),
+        "target2": plan.get("target2"),
+        "stop_pct": plan.get("stop_pct"),
+        "pos_pct": plan.get("pos_pct"),
+        "regime": (state or {}).get("label") if isinstance(state, dict) else None,
+        "regime_date": (state or {}).get("date") if isinstance(state, dict) else None,
+        "source": plan.get("source"),
+        "note": plan.get("note"),
+    }
+
+
+def _mode_phrase(mode: str) -> str:
+    """买入执行方式 → 人话。"""
+    return {
+        "zone": "价格进入买入区间才成交",
+        "next_open": "次日开盘价成交",
+        "market": "立即按市价成交",
+    }.get(mode or "", "按计划成交")
+
+
+def _sell_detail(
+    plan: dict,
+    px: float,
+    qty: int,
+    held: int,
+    reason: str,
+    *,
+    day_high: float | None = None,
+    cost: float | None = None,
+    protect: dict | None = None,
+) -> dict:
+    """卖出决策依据快照 (v0.3.60, 用户 m36301「卖出达到什么条件触发」)。
+
+    reason 已经是 _try_sell 拼好的触发条件文案 (如「触及止损 13.34」/
+    「冲高回落 2.31% ...」/「仓位超今日上限 10.5% 减仓到 10.5%」), 这里把
+    计划里对应的阈值一并存下, 便于事后核对「当时那条线画在哪」。
+    """
+    out = {
+        "kind": "plan_sell",
+        "plan_id": plan.get("id"),
+        "reason": reason,
+        "trigger": reason,
+        "px": round(float(px), 4),
+        "qty": int(qty),
+        "held": int(held),
+        "stop": plan.get("stop"),
+        "trail_stop": plan.get("trail_stop"),
+        "target1": plan.get("target1"),
+        "target2": plan.get("target2"),
+    }
+    if day_high is not None and day_high > 0:
+        out["day_high"] = round(float(day_high), 4)
+    if cost is not None and cost > 0:
+        out["cost"] = round(float(cost), 4)
+        out["pnl_pct"] = round((float(px) / float(cost) - 1.0) * 100.0, 2)
+    if isinstance(protect, dict):
+        if protect.get("cap_pct") is not None:
+            out["cap_pct"] = round(float(protect["cap_pct"]), 2)
+        if protect.get("target_pct") is not None:
+            out["cap_target_pct"] = round(float(protect["target_pct"]), 2)
+    return out
+
+
 def _note_adj(plan: dict, info: dict) -> None:
     """把本次用的系数写进计划 (last_adj / last_adj_reason / adj_history 最近 20 条)。"""
     adj = float(info.get("adj") or 1.0)
@@ -905,6 +1004,9 @@ def create_plans_from_rows(
     out.skipped = skipped
     out.holdings = holdings
     out.portfolio = portfolio
+    # v0.3.54: 告诉前端「这批计划用的情绪周期是不是今天的」—— 不是今天时,
+    # 计划可以先建好, 但要等当天情绪周期补算完 (约 09:35) 才会真正买入。
+    out.state_freshness = trade_plan.state_freshness(state)
     return out, state
 
 
@@ -1046,12 +1148,16 @@ def evaluate_plans(
     data_dir: Path,
     snapshot: dict[str, float],
     account_id: str = paper.DEFAULT_ACCOUNT_ID,
+    day_highs: dict[str, float] | None = None,
 ) -> list[dict]:
     """盘中钩子: 按最新快照推进所有计划, 返回计划事件列表 (只产出不投递)。
 
     调用方 (quote_service) 在 evaluate_intraday 之前调用本函数, 使计划触发出来的
     market 单能在同一轮被撮合。逐条计划独立捕获异常: 单个计划出错不影响其它计划,
     更不影响行情监控主链路。
+
+    `day_highs`: 各标的**当日最高价** (来自 enriched 的 raw_high)。v0.3.56 起用于
+    「冲高回落保护」; 不传则该项保护自动跳过 (旧调用方无需改)。
 
     冻结 (status != "active") 账户直接返回空列表: 计划既不触发买卖也不推进状态
     (不写 last_error / 不做过期), 账户「启动」后从原状态继续。
@@ -1080,6 +1186,7 @@ def evaluate_plans(
         )
         # 硬闸门按「当前仓位」口径用本轮实时快照估值 (只在有 pending 计划时透传)
         ctx["price_map"] = snapshot if has_pending else None
+        protect = _over_cap_plan(data_dir, account_id, snapshot, cfg, ctx)
         changed: list[dict] = []
         for plan in plans:
             if plan["status"] in ("closed", "expired", "cancelled"):
@@ -1094,7 +1201,25 @@ def evaluate_plans(
                     if plan["status"] == "pending":
                         _try_buy(data_dir, plan, px, account_id, orders, events, ctx)
                     elif plan["status"] in _LIVE_STATUSES:
-                        _try_sell(data_dir, plan, px, account_id, orders, events)
+                        raw_high = (day_highs or {}).get(plan["symbol"])
+                        try:
+                            day_high = float(raw_high) if raw_high is not None else None
+                        except (TypeError, ValueError):
+                            day_high = None
+                        if day_high is not None and day_high <= 0:
+                            day_high = None
+                        _try_sell(
+                            data_dir,
+                            plan,
+                            px,
+                            account_id,
+                            orders,
+                            events,
+                            ctx=ctx,
+                            day_high=day_high,
+                            protect=protect,
+                            positions=positions,
+                        )
                 if plan != before and plan not in changed:
                     changed.append(plan)
             except Exception as e:  # noqa: BLE001 — 单计划失败不阻断其它计划
@@ -1108,6 +1233,76 @@ def evaluate_plans(
             except Exception as e:  # noqa: BLE001 — 落盘失败仅告警, 下一轮重试
                 logger.warning("paper plan 保存失败 %s: %s", plan.get("id"), e)
     return events
+
+
+def _over_cap_plan(
+    data_dir: Path,
+    account_id: str,
+    snapshot: dict[str, float],
+    cfg: dict,
+    ctx: dict | None = None,
+) -> dict | None:
+    """算「当前仓位超出今日上限多少市值」, 供本轮各持仓计划分摊减仓。
+
+    用户 m33934 要的是「超限就卖」, 但一轮行情里每只持仓都会各自跑一遍
+    `_try_sell`; 如果每只都按「全部超出金额」去卖就会卖过头。所以这里一次性
+    算出**总共需要减掉多少市值** (`need_value`), 由各计划依次卖出并从
+    `need_value` 里扣减, 直到减够为止。
+
+    上限口径与「今日决策」卡完全同源: `suggested_exposure_pct` 用的是
+    `suggested_exposure_pct` (择时 × 情绪 × 外围, 与 /api/risk/advice 一致),
+    再受 `cfg.max_total_exposure_pct` (默认 100 = 不额外收紧) 约束。
+    传 ctx 时复用其已算好的 state/radar, 不重复取数。
+
+    返回 None 表示不需要减仓 (未超限 / 开关关闭 / 取数失败)。
+    """
+    if not cfg.get("trim_over_cap_enabled", True):
+        return None
+    if not snapshot:
+        return None
+    try:
+        kwargs: dict = {}
+        if isinstance(ctx, dict):
+            if ctx.get("state") is not None:
+                kwargs["state"] = ctx.get("state")
+            rad = ctx.get("radar")
+            if isinstance(rad, dict) and rad.get("global_exposure") is not None:
+                kwargs["risk"] = float(rad.get("global_exposure") or 1.0)
+        cap_pct = suggested_exposure_pct(data_dir, account_id, **kwargs)
+    except Exception as e:  # noqa: BLE001 — 取不到上限就不减仓, 绝不误卖
+        logger.warning("超额减仓: 取今日上限失败, 本轮不减仓: %s", e)
+        return None
+    if cap_pct is None or cap_pct >= 100:
+        return None
+    gate = float(cfg.get("max_total_exposure_pct") or 100.0)
+    if gate < cap_pct:
+        cap_pct = gate
+    target_pct = trade_plan.trim_target_pct(cap_pct, cfg)
+    try:
+        ov = paper.overview(data_dir, snapshot, account_id=account_id) or {}
+        total = float(ov.get("total") or 0.0)
+        mv = float(ov.get("market_value") or 0.0)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("超额减仓: 估值失败, 本轮不减仓: %s", e)
+        return None
+    if total <= 0:
+        return None
+    current_pct = mv / total * 100.0
+    if current_pct <= target_pct:
+        return None
+    need_value = (current_pct - target_pct) / 100.0 * total
+    if need_value <= 0:
+        return None
+    logger.info(
+        "超额减仓: 当前仓位 %.2f%% > 目标 %.2f%% (上限 %.1f%%), 需减 %.0f 元",
+        current_pct, target_pct, cap_pct, need_value,
+    )
+    return {
+        "cap_pct": cap_pct,
+        "target_pct": target_pct,
+        "current_pct": round(current_pct, 2),
+        "need_value": need_value,
+    }
 
 
 def _try_buy(
@@ -1154,6 +1349,17 @@ def _try_buy(
 
     ctx = ctx if isinstance(ctx, dict) else buy_ctx(data_dir, account_id)
     cfg = ctx.get("cfg") or load_cfg(data_dir, account_id)
+
+    # v0.3.54: 情绪周期还没算出「今天」→ 这一笔先不买。
+    # 用户原话: 「如果在的时候买入卖出股票, 情绪周期这个因素不是昨天的吗,
+    # 会影响准确度的」→ 宁可晚几分钟, 也不拿昨天的情绪定今天的仓位。
+    # 只挡买入 (计划留 pending, 数据一到下一轮就自动触发); 卖出完全不看这里。
+    if cfg.get("require_fresh_state", True):
+        fresh = trade_plan.state_freshness(ctx.get("state"))
+        if not fresh.get("ready"):
+            plan["last_error"] = fresh.get("reason")
+            return
+
     info = _plan_adj(plan, ctx)
     _note_adj(plan, info)
     qty, why = _sized_qty(
@@ -1202,6 +1408,7 @@ def _try_buy(
             source=f"plan:{plan['id']}",
             # 只数上限已经在上面按 cfg.max_symbols 判过, 这里不再叠一层固定闸门
             max_position_symbols=max_symbols or None,
+            detail=_buy_detail(plan, px, qty, base, info, mode, low, high, ctx, why),
         )
     except Exception as e:  # noqa: BLE001 — 建单异常留痕, 留 pending 下轮重试
         plan["last_error"] = f"建单异常: {e}"
@@ -1234,6 +1441,107 @@ def _try_buy(
     )
 
 
+def _trim_over_cap(
+    plan: dict,
+    px: float,
+    held: int,
+    cost: float | None,
+    protect: dict | None,
+    cfg: dict,
+) -> tuple[str, int] | None:
+    """超额减仓: 当前仓位超过「今日上限」时, 卖出把仓位压回上限所需的股数。
+
+    用户 m33934: 「我还想要当前仓位超过今日上限时, 能够尽可能的止损或者止盈卖出,
+    因为过往的历史经验就是, 行情不好, 特别容易冲高回落」。
+
+    设计要点 (避免变成「择时直接砸盘」):
+      - 只有**已经超限**这个客观事实成立时才动手 (need_value > 0), 不是系数一变就卖;
+      - 需要的金额按「超出的市值」算, 由各持仓计划依次分摊; 每卖出一笔就从
+        `protect["need_value"]` 里扣掉, 不会重复超额卖出;
+      - 卖到「上限 × trim_to_cap_ratio%」为止 (用户选 100 = 刚好贴住上限);
+      - 受 T+1 约束 (由 _sell_qty 统一裁剪)。
+    返回 (reason, want_qty) 或 None。
+    """
+    if not protect or not cfg.get("trim_over_cap_enabled", True):
+        return None
+    need_value = float(protect.get("need_value") or 0.0)
+    if need_value <= 0 or px <= 0 or held <= 0:
+        return None
+    cap_pct = protect.get("cap_pct")
+    target_pct = protect.get("target_pct")
+    # 需要的股数: 覆盖超出金额即可, 100 股整数倍
+    want = int((need_value / px) // 100 * 100)
+    if want <= 0:
+        want = 100
+    want = min(want, held)
+    if want <= 0:
+        return None
+    tag = ""
+    if cost is not None and cost > 0:
+        pnl_pct = (px / cost - 1.0) * 100.0
+        tag = f"{'止盈' if pnl_pct >= 0 else '止损'} {pnl_pct:+.2f}%"
+    reason = (
+        f"仓位超今日上限 {float(cap_pct or 0):.1f}% 减仓到 {float(target_pct or 0):.1f}%"
+        + (f" ({tag})" if tag else "")
+    )
+    return reason, want
+
+
+def _trail_from_high(
+    plan: dict,
+    px: float,
+    held: int,
+    cost: float | None,
+    day_high: float | None,
+    cfg: dict,
+    state,
+) -> tuple[str, int] | None:
+    """冲高回落保护: 从当日最高价回落一定幅度就卖出锁利润。
+
+    用户 m33934: 「我还想要防止冲高回落, 把当日的盈利弄没了, 我想要持仓的股票从
+    当天的高点回落一定的百分比的时候, 就可以锁定盈利, 尽可能防止冲高回落,
+    由盈利变为亏损走人。也可以考虑一下根据大盘行情来。」
+
+    两个条件必须同时成立 (缺一不可):
+      1. 当日最高价相对成本至少浮盈 `min_profit_pct`% —— 真的冲高过, 有利润可锁;
+         没有这一条就等于给所有持仓装无脑止损, 与「锁定盈利」的目的相反;
+      2. 现价从当日最高价回落 `trigger_pct`% —— 已经回落了, 该走。
+    阈值随大盘情绪收紧 (weak 时 2% → 1.2%), 由 trail_from_high_threshold 给出。
+    触发后按 `trail_from_high_ratio`% (默认 50%) 卖出, 不一次清仓。
+    """
+    if not cfg.get("trail_from_high_enabled", True):
+        return None
+    if day_high is None or day_high <= 0 or px <= 0 or held <= 0:
+        return None
+    if cost is None or cost <= 0:
+        return None
+    th = trade_plan.trail_from_high_threshold(state, cfg)
+    if not th.get("enabled"):
+        return None
+    min_profit = float(th.get("min_profit_pct") or 0.0)
+    trigger = float(th.get("trigger_pct") or 0.0)
+    if min_profit <= 0 or trigger <= 0:
+        return None
+    high_profit_pct = (day_high / cost - 1.0) * 100.0
+    if high_profit_pct < min_profit:
+        return None
+    fall_pct = (1.0 - px / day_high) * 100.0
+    if fall_pct < trigger:
+        return None
+    ratio = float(cfg.get("trail_from_high_ratio", 50.0)) / 100.0
+    want = int((held * max(min(ratio, 1.0), 0.05)) // 100 * 100)
+    if want <= 0:
+        want = min(100, held)
+    want = min(want, held)
+    if want <= 0:
+        return None
+    reason = (
+        f"冲高回落 {fall_pct:.2f}% (当日最高 {day_high:.2f} 曾浮盈 {high_profit_pct:+.2f}%, "
+        f"阈值 {trigger:.2f}%) 锁定盈利"
+    )
+    return reason, want
+
+
 def _try_sell(
     data_dir: Path,
     plan: dict,
@@ -1241,15 +1549,46 @@ def _try_sell(
     account_id: str,
     orders: list[dict],
     events: list[dict],
+    *,
+    ctx: dict | None = None,
+    day_high: float | None = None,
+    protect: dict | None = None,
+    positions: dict[str, dict] | None = None,
 ) -> None:
-    """holding 计划: 止损/目标1 减半/目标2 清仓。"""
+    """holding 计划: 止损/移动止损/目标2 清仓/超额减仓/冲高回落/目标1 减半。
+
+    v0.3.56 新增两条「保护利润」分支 (用户 m33934), 分支优先级:
+      止损 > 移动止损 > 目标2 清仓 > {超额减仓, 冲高回落} 取量大者 > 目标1 减半。
+    前三条是「必须走」的硬条件; 中间两条是「保护」, 互相之间取卖出量大的那个,
+    避免同一轮先减半再减仓来回下两笔单; 目标1 减半排在最后, 因为它是止盈动作,
+    在已经超限/已经回落的情况下不需要再单独减半。
+    """
     if _pending_order_of(orders, plan["id"], "sell") is not None:
         return
     capacity = paper.sell_capacity(data_dir, plan["symbol"], account_id)
     # 清仓目标按「持仓股数」算 (可卖数量受 T+1 约束, 不能拿来当清仓目标)
-    held = int((paper.load_positions(data_dir, account_id).get(plan["symbol"]) or {}).get("qty") or 0)
+    pos = (positions or paper.load_positions(data_dir, account_id)).get(plan["symbol"]) or {}
+    held = int(pos.get("qty") or 0)
     if held <= 0:
         return
+    cost: float | None = None
+    for key in ("entry_price", "entry_ref"):
+        val = plan.get(key)
+        if val:
+            try:
+                cost = float(val)
+            except (TypeError, ValueError):
+                cost = None
+            if cost:
+                break
+    if cost is None:
+        raw_cost = pos.get("avg_cost")
+        try:
+            cost = float(raw_cost) if raw_cost else None
+        except (TypeError, ValueError):
+            cost = None
+    cfg = (ctx or {}).get("cfg") or load_cfg(data_dir, account_id)
+    state = (ctx or {}).get("state")
     stop = plan.get("stop")
     trail = plan.get("trail_stop")
     t1 = plan.get("target1")
@@ -1263,8 +1602,19 @@ def _try_sell(
         reason, want = f"触及移动止损 {float(trail):.2f}", held
     elif t2 is not None and px >= float(t2):
         reason, want = f"触及目标2 {float(t2):.2f}", held
-    elif t1 is not None and px >= float(t1) and not plan.get("t1_done"):
-        reason, want = f"触及目标1 {float(t1):.2f} 减半", max(int(held // 2), 100)
+    else:
+        # 保护类: 超额减仓 与 冲高回落, 取卖出量大的那个
+        candidates: list[tuple[str, int]] = []
+        for cand in (
+            _trim_over_cap(plan, px, held, cost, protect, cfg),
+            _trail_from_high(plan, px, held, cost, day_high, cfg, state),
+        ):
+            if cand is not None and cand[1] > 0:
+                candidates.append(cand)
+        if candidates:
+            reason, want = max(candidates, key=lambda item: item[1])
+        elif t1 is not None and px >= float(t1) and not plan.get("t1_done"):
+            reason, want = f"触及目标1 {float(t1):.2f} 减半", max(int(held // 2), 100)
     if reason is None or want <= 0:
         return
 
@@ -1284,6 +1634,16 @@ def _try_sell(
             order_type="market",
             ref_price=px,
             source=f"plan:{plan['id']}",
+            detail=_sell_detail(
+                plan,
+                px,
+                qty,
+                held,
+                reason,
+                day_high=day_high,
+                cost=cost,
+                protect=protect,
+            ),
         )
     except Exception as e:  # noqa: BLE001
         plan["last_error"] = f"建单异常: {e}"
@@ -1300,6 +1660,12 @@ def _try_sell(
         base = plan.get("entry_price") or plan.get("entry_ref")
         if base:
             plan["trail_stop"] = round(float(base), 2)
+    # 超额减仓成功一笔后, 把剩余要减的金额扣掉, 供后面的持仓计划继续分摊,
+    # 避免同一轮内每个计划都按「原始超出金额」各卖一遍 (会卖过头)。
+    if protect is not None and reason.startswith("仓位超今日上限"):
+        spent = float(qty) * float(px or 0.0)
+        left = float(protect.get("need_value") or 0.0) - spent
+        protect["need_value"] = max(left, 0.0)
     events.append(
         _event(
             plan,

@@ -25,6 +25,35 @@ from app.services.ext_data import (
 
 logger = logging.getLogger(__name__)
 
+def _only_local() -> bool:
+    """本实例是否处于「只算不拉」模式 (运行态隔离)。
+
+    2026-11-18 实测: 1923 打开 pipeline_pull_only_local 后盘后管道与盘前维表
+    都不再拉数, 但 ext_data 的 PullScheduler 仍在跑 (概念/行业板块成分,
+    单轮 700+ 次外部请求), 两边共用同一把 key 时配额照样被抢。该开关是
+    运行态隔离的唯一定义处, 这里必须一并遵守。
+
+    preferences 在模块顶层导入会造成循环依赖 (preferences -> ... -> ext_pull),
+    故延迟导入; 任何异常一律视为「可以拉」, 不能因为读配置失败把用户正常的
+    定时拉取静默停掉。
+    """
+    try:
+        from app.services import preferences
+        return bool(preferences.get_pipeline_pull_only_local())
+    except Exception:  # noqa: BLE001 - 读配置失败不应阻断正常拉取
+        return False
+
+
+def _mark_skipped_only_local(fresh: ExtConfig, store: ExtConfigStore) -> None:
+    """把一次因「只算不拉」被跳过的拉取写回配置状态 (界面可见)。"""
+    fresh.pull.last_status = "skipped"
+    fresh.pull.last_message = "只算不拉模式 (本实例不联网取数)"
+    fresh.pull.next_run = (
+        datetime.now(UTC) + timedelta(minutes=max(int(fresh.pull.schedule_minutes), 1))
+    ).isoformat()
+
+
+
 _pull_client: ContextVar[httpx.AsyncClient | None] = ContextVar("ext_pull_client", default=None)
 
 
@@ -794,7 +823,12 @@ class PullScheduler:
                 _is_scheduled_day(now, fresh.pull)
                 and now >= target and not _ran_at_or_after(fresh.pull, target)
             ):
-                await self._execute_pull(fresh, store)
+                if _only_local():
+                    _mark_skipped_only_local(fresh, store)
+                    await run_ext_data_io(store.upsert, fresh, keep_strategy_cache=True)
+                    logger.info("PullScheduler: %s skipped (只算不拉模式)", config.id)
+                else:
+                    await self._execute_pull(fresh, store)
                 continue
             nxt = _next_scheduled_target(now, hhmm, fresh.pull)
             # 预告下次运行时间 (UTC ISO, 与间隔制同口径), 供前端展示
@@ -860,7 +894,12 @@ class PullScheduler:
                     continue
 
                 # 先执行一次 (启用即拉取, 让用户立刻看到生效)
-                await self._execute_pull(fresh, store)
+                if _only_local():
+                    _mark_skipped_only_local(fresh, store)
+                    await run_ext_data_io(store.upsert, fresh, keep_strategy_cache=True)
+                    logger.info("PullScheduler: %s skipped (只算不拉模式)", config.id)
+                else:
+                    await self._execute_pull(fresh, store)
 
                 # 间隔取自最新配置 (每次重新读取, 修复改间隔不生效)
                 interval = max(pull.schedule_minutes * 60, 60)  # 至少 60s

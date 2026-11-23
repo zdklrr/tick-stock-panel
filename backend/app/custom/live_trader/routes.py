@@ -34,6 +34,7 @@ class ConfigRequest(BaseModel):
     max_orders_per_day: int | None = Field(default=None, ge=0, le=200)
     max_order_amount: float | None = Field(default=None, gt=0, le=10_000_000)
     poll_seconds: int | None = Field(default=None, ge=2, le=300)
+    cache_seconds: int | None = Field(default=None, ge=0, le=600)
 
 
 def build_router() -> APIRouter:
@@ -139,21 +140,34 @@ def build_router() -> APIRouter:
         return {"broker": call(require_service().disconnect)}
 
     @router.get("/account")
-    def get_account():
-        """真实资金 + 持仓 (只读现读客户端)。"""
-        return call(require_service().account_info)
+    def get_account(refresh: bool = False):
+        """真实资金 + 持仓 (只读现读客户端)。
+
+        ``refresh=true`` 跳过快取缓存强制现读 —— 前端点「刷新」时用, 平时靠
+        ``cache_seconds`` 复用, 免得同花顺每读一次表就弹一次拷贝验证码。
+        """
+        svc = require_service()
+        if refresh:
+            call(svc.invalidate_cache)
+        return call(svc.account_info)
 
     @router.get("/orders")
     def get_orders(limit: int = 100):
         return {"orders": call(require_service().recent_orders, limit)}
 
     @router.get("/entrusts")
-    def get_entrusts():
-        return {"entrusts": call(require_service().live_entrusts)}
+    def get_entrusts(refresh: bool = False):
+        svc = require_service()
+        if refresh:
+            call(svc.invalidate_cache)
+        return {"entrusts": call(svc.live_entrusts)}
 
     @router.get("/trades")
-    def get_trades():
-        return {"trades": call(require_service().live_trades)}
+    def get_trades(refresh: bool = False):
+        svc = require_service()
+        if refresh:
+            call(svc.invalidate_cache)
+        return {"trades": call(svc.live_trades)}
 
     @router.post("/mirror")
     def post_mirror(account: str | None = None):

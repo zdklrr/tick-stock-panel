@@ -1663,6 +1663,19 @@ class QuoteService:
                         enriched_today["raw_close"].to_list(),
                         strict=False,
                     ))
+                    # 当日最高价: v0.3.56 起供「冲高回落保护」用 (raw_high = 当日最高)。
+                    # 缺列/空值时该项保护自动跳过, 不影响其它卖出分支。
+                    day_highs: dict[str, float] = {}
+                    if "raw_high" in enriched_today.columns:
+                        try:
+                            day_highs = dict(zip(
+                                enriched_today["symbol"].to_list(),
+                                enriched_today["raw_high"].to_list(),
+                                strict=False,
+                            ))
+                        except Exception as e:  # noqa: BLE001
+                            logger.debug("当日最高价快照构建失败 (冲高回落保护跳过): %s", e)
+                            day_highs = {}
                     paper_events: list[dict] = []
                     # 名称映射: enriched 已 drop name 列, 走维表 memo 建 symbol→name,
                     # 供下面统一回填 (成交/跟单/计划事件都只带裸代码)。
@@ -1678,7 +1691,9 @@ class QuoteService:
                         # evaluate_intraday 撮合, 否则要等下一次轮询 (盘中可能几分钟)。
                         try:
                             paper_events.extend(
-                                paper_plans.evaluate_plans(data_dir, snapshot, account_id=acc_id))
+                                paper_plans.evaluate_plans(
+                                    data_dir, snapshot, account_id=acc_id,
+                                    day_highs=day_highs))
                         except Exception as e:  # noqa: BLE001 — 计划失败不阻断撮合/跟单
                             logger.warning("交易计划触发失败 account=%s: %s", acc_id, e)
                         paper_events.extend(

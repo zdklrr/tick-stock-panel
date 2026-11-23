@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import types
 from pathlib import Path
 
 import pytest
 
+from app.custom.live_trader import broker as live_broker
 from app.custom.live_trader import service as live_service
 from app.custom.live_trader.broker import from_ths_symbol, to_ths_symbol
 from app.strategy import paper
@@ -26,6 +28,9 @@ class FakeBroker:
         self._connected = connected
         self.trades: list[tuple] = []
         self.raise_on_trade: Exception | None = None
+        # 读表调用计数: 用来验证 TTL 缓存真的减少了读客户端的次数
+        self.reads: dict[str, int] = {"balance": 0, "positions": 0, "entrusts": 0, "trades": 0}
+        self.raise_on_read: Exception | None = None
 
     @property
     def connected(self) -> bool:
@@ -48,6 +53,9 @@ class FakeBroker:
         return {"ok": True, "entrust_no": f"E{len(self.trades):03d}", "ths_symbol": symbol}
 
     def balance(self) -> dict:
+        self.reads["balance"] += 1
+        if self.raise_on_read:
+            raise self.raise_on_read
         return {
             "cash_available": 10000.0,
             "cash_balance": 10000.0,
@@ -58,7 +66,25 @@ class FakeBroker:
         }
 
     def positions(self) -> list[dict]:
+        self.reads["positions"] += 1
+        if self.raise_on_read:
+            raise self.raise_on_read
         return []
+
+    def entrusts(self) -> list[dict]:
+        self.reads["entrusts"] += 1
+        if self.raise_on_read:
+            raise self.raise_on_read
+        return [{"委托编号": "E001"}]
+
+    def today_trades(self) -> list[dict]:
+        """注意: 不能用 ``trades`` 作方法名 —— 本替身已把 ``trades`` 用作
+        「发单调用记录」的列表, 同名会盖掉它, 导致所有 ``broker.trades == [...]``
+        断言报 ``'list' object is not callable``。"""
+        self.reads["trades"] += 1
+        if self.raise_on_read:
+            raise self.raise_on_read
+        return [{"成交编号": "T001"}]
 
     def connect(self) -> dict:
         self._connected = True
@@ -225,6 +251,66 @@ def test_dry_run_logs_but_does_not_trade(env: Path):
     assert logs[0]["decision"] == "dry_run"
 
 
+def test_dry_run_does_not_mark_order_as_mirrored(env: Path):
+    """演练过的单, 关掉演练后必须还能真发出去。
+
+    0.3.52 验收时实际踩到: `_execute` 原来无论 send 还是 dry_run 都写进
+    `mirrored`, 于是演练一次之后这笔单被判成「已镜像过」, 关掉演练也永远
+    发不出去 —— 而且走的是 skip 分支, 连日志都没有, 完全静默。
+    """
+    broker = FakeBroker()
+    service = live_service.LiveService(env, broker=broker)
+    service.update_config(
+        {"enabled": True, "dry_run": True, "accounts": ["acc_live"]}
+    )
+    order = _make_order(env)
+
+    first = service.mirror_once()
+    assert first[0]["decision"] == "dry_run"
+    assert order["id"] not in (service._state.get("mirrored") or [])
+
+    # 关掉演练, 同一笔单必须真的发出去
+    service.update_config({"dry_run": False})
+    second = service.mirror_once()
+    assert len(second) == 1, "演练过的单关掉演练后必须还能发"
+    assert second[0]["decision"] == "send"
+    assert broker.trades == [("buy", SYM, 10.0, 1000)]
+    assert order["id"] in (service._state.get("mirrored") or [])
+
+
+def test_cancel_all_without_visible_button_is_not_an_error(monkeypatch):
+    """撤单页没有可见的「全撤」按钮时(本来就没有挂单), 不算错误。
+
+    easytrader 原版在这种情况下会抛 `ElementNotFoundError {'best_match':
+    '是(Y)'}`, 因为它在 `TopWndTips` 这个 0 子控件提示窗里找按钮。
+    """
+    broker = live_broker.LiveBroker("fake.exe")
+
+    user = types.SimpleNamespace(
+        _get_left_menus_handle=types.SimpleNamespace(cache_clear=lambda: None),
+        _switch_left_menus=lambda path: None,
+        _app=types.SimpleNamespace(top_window=lambda: types.SimpleNamespace()),
+    )
+    broker._user = user
+
+    monkeypatch.setattr(live_broker, "_handle_of", lambda w: 1234)
+    monkeypatch.setattr(live_broker, "_find_visible_child_deep", lambda *a, **kw: 0)
+    monkeypatch.setattr(live_broker, "auto_confirm_dialogs", lambda **kw: 0)
+    monkeypatch.setattr(live_broker, "session_locked", lambda: False)
+
+    out = broker._do_cancel_all()
+    assert out["ok"] is True
+    assert out["cancelled"] == 0
+
+
+def test_confirm_cancel_returns_false_when_no_dialog(monkeypatch):
+    """没有确认框可点时如实返回 False, 不要卡死等满轮询。"""
+    broker = live_broker.LiveBroker("fake.exe")
+    monkeypatch.setattr(live_broker, "_visible_dialogs", lambda: [])
+    assert broker._confirm_cancel(tries=1) is False
+
+
+
 def test_send_passes_gates_and_trades(svc):
     order = _make_order(svc.data_dir)
     results = svc.mirror_once()
@@ -383,3 +469,121 @@ def test_config_persists_across_instances(env: Path):
     assert cfg["enabled"] is True
     assert cfg["dry_run"] is False
     assert cfg["max_orders_per_day"] == 3
+
+
+# ── 读表缓存 (降低同花顺拷贝验证码频率) ──────────────────
+
+
+def test_cache_seconds_default_is_positive(env: Path):
+    service = live_service.LiveService(env, broker=FakeBroker())
+    assert service.get_config()["cache_seconds"] == 20
+
+
+def test_cache_seconds_can_be_clamped(env: Path):
+    service = live_service.LiveService(env, broker=FakeBroker())
+    assert service.update_config({"cache_seconds": 0})["cache_seconds"] == 0
+    assert service.update_config({"cache_seconds": 600})["cache_seconds"] == 600
+
+
+def test_account_info_reads_once_within_ttl(env: Path):
+    broker = FakeBroker()
+    service = live_service.LiveService(env, broker=broker)
+    service.update_config({"cache_seconds": 60})
+    first = service.account_info()
+    second = service.account_info()
+    assert first == second
+    # 两次请求只读了一遍客户端 —— 这就是减少验证码的关键
+    assert broker.reads["balance"] == 1
+    assert broker.reads["positions"] == 1
+
+
+def test_account_info_refetches_after_invalidate(env: Path):
+    broker = FakeBroker()
+    service = live_service.LiveService(env, broker=broker)
+    service.update_config({"cache_seconds": 60})
+    service.account_info()
+    service.invalidate_cache()
+    service.account_info()
+    assert broker.reads["balance"] == 2
+    assert broker.reads["positions"] == 2
+
+
+def test_account_info_refetches_after_ttl_expires(env: Path, monkeypatch):
+    broker = FakeBroker()
+    service = live_service.LiveService(env, broker=broker)
+    service.update_config({"cache_seconds": 20})
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(live_service.time, "monotonic", lambda: clock["now"])
+    service.account_info()
+    clock["now"] += 19.0
+    service.account_info()
+    assert broker.reads["balance"] == 1  # 还没过期
+    clock["now"] += 2.0
+    service.account_info()
+    assert broker.reads["balance"] == 2  # 过期了, 重新读
+
+
+def test_cache_seconds_zero_disables_cache(env: Path):
+    broker = FakeBroker()
+    service = live_service.LiveService(env, broker=broker)
+    service.update_config({"cache_seconds": 0})
+    service.account_info()
+    service.account_info()
+    assert broker.reads["balance"] == 2
+
+
+def test_cache_does_not_swallow_errors(env: Path):
+    from app.custom.live_trader.broker import BrokerError
+
+    broker = FakeBroker()
+    service = live_service.LiveService(env, broker=broker)
+    service.update_config({"cache_seconds": 60})
+    broker.raise_on_read = BrokerError("客户端响应超时 (60 秒)")
+    with pytest.raises(BrokerError):
+        service.account_info()
+    # 失败不能进缓存, 下一次还得重试
+    broker.raise_on_read = None
+    assert service.account_info()["balance"]["total_asset"] == 10000.0
+    assert broker.reads["balance"] == 2
+
+
+def test_entrusts_and_trades_are_cached(env: Path):
+    class TradesBroker(FakeBroker):
+        """``trades`` 在父类里是「发单记录列表」, 这里给成交表单独一个真实方法名
+        不行 —— 服务端调的是 ``broker.trades()``。用实例属性覆盖成函数即可。"""
+
+    broker = TradesBroker()
+    broker.trades = lambda: broker.today_trades()  # type: ignore[method-assign]
+    service = live_service.LiveService(env, broker=broker)
+    service.update_config({"cache_seconds": 60})
+    assert service.live_entrusts() == [{"委托编号": "E001"}]
+    assert service.live_entrusts() == [{"委托编号": "E001"}]
+    assert broker.reads["entrusts"] == 1
+    assert service.live_trades() == [{"成交编号": "T001"}]
+    assert service.live_trades() == [{"成交编号": "T001"}]
+    assert broker.reads["trades"] == 1
+
+
+def test_update_config_clears_cache(env: Path):
+    broker = FakeBroker()
+    service = live_service.LiveService(env, broker=broker)
+    service.update_config({"cache_seconds": 60})
+    service.account_info()
+    service.update_config({"cache_seconds": 30})
+    service.account_info()
+    assert broker.reads["balance"] == 2
+
+
+def test_mirror_send_clears_cache(env: Path):
+    broker = FakeBroker()
+    service = live_service.LiveService(env, broker=broker)
+    service.update_config(
+        {"enabled": True, "dry_run": False, "accounts": ["acc_live"], "cache_seconds": 60}
+    )
+    service.account_info()
+    _raw_order(env)
+    service.mirror_once()
+    service.account_info()
+    # 发过单之后必须重新读, 否则前端看不到新委托
+    assert broker.reads["balance"] == 2
+

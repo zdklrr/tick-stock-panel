@@ -431,6 +431,25 @@ def get_pipeline_pull_index() -> bool:
     return load().get("pipeline_pull_index", True)
 
 
+def get_pipeline_pull_only_local() -> bool:
+    """盘后管道是否「只算不拉」—— 完全不向外部行情源取数, 只做本地计算。默认 False。
+
+    用途 (2026-11-18 用户要求 923/1923 运行态相互独立):
+    同一套 fuyao_api_key 被两个实例共用 -> 配额互相挤占, 1923 的盘后管道
+    每次都被 `HTTP 429: /api/a-share/prices/historical` 打死, `paper_settle`
+    建账以来一次都没跑成功 (日志里 paper_settle 出现 0 次)。
+
+    打开后 1923 不再自己拉行情, 日K/除权/维表全部由 923 的 rsync 单向提供
+    (sync_from_923.sh 每天 16:30 同步 10 个行情目录 + 4 个维表), 自己只跑
+    enriched / regime / mainline / 模拟盘结算 / 自动跟单 —— 运行态独立,
+    固定数据共享。
+
+    注意: 该开关只挡「拉取」, 不挡任何本地计算; 且与三个单类型开关是
+    与关系之外的上位开关 (任一个为 True 也不会去拉)。
+    """
+    return bool(load().get("pipeline_pull_only_local", False))
+
+
 def get_pipeline_regime_enabled() -> bool:
     """盘后管道是否自动计算市场环境(regime)。默认 False。
 
@@ -614,6 +633,23 @@ def set_pipeline_pull_types(cfg: dict) -> dict:
     }
     save(updates)
     return get_pipeline_pull_types()
+
+
+def set_pipeline_pull_only_local(enabled: bool) -> dict:
+    """保存「只算不拉」上位开关。
+
+    打开时同时把三个单类型拉取开关落成 False, 让界面上的勾选框与实际行为
+    一致 (否则用户会看到「A股已勾选」却完全不拉, 误以为管道坏了)。
+    """
+    on = bool(enabled)
+    updates: dict = {"pipeline_pull_only_local": on}
+    if on:
+        updates.update({k: False for k in _PIPELINE_PULL_KEYS})
+    save(updates)
+    return {
+        "pipeline_pull_only_local": get_pipeline_pull_only_local(),
+        **get_pipeline_pull_types(),
+    }
 
 
 def get_pipeline_index_symbols() -> str:

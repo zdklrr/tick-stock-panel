@@ -19,12 +19,16 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 
 logger = logging.getLogger(__name__)
 
 # 默认同花顺下单客户端路径 (用户机器实测路径, 可在配置里覆盖)
 DEFAULT_EXE_PATH = r"F:\软件安装\同花顺\同花顺\xiadan.exe"
+
+# 交易客户端主窗口标题 (easytrader 的 _config.TITLE 同值)
+_MAIN_TITLE = "网上股票交易系统5.0"
 
 # 单次 GUI 操作的超时 (秒)。easytrader 单笔下单 3~5 秒, 读持仓 1~2 秒。
 DEFAULT_TIMEOUT = 30.0
@@ -300,13 +304,137 @@ _CID_CAPTCHA_EDIT = 0x964  # Edit, 输入框
 _CID_CAPTCHA_ERROR = 0x966  # Static, 「验证码错误!!」
 _CID_BTN_OK = 0x1  # Button, 确定
 _CID_BTN_CANCEL = 0x2  # Button, 取消
+_CID_BTN_YES = 1764  # Button, 「是(Y)」—— 撤单确认框
+_CID_CANCEL_ALL = 30001  # Button, 「全撤(Z /)」—— 撤单页快速撤单
+# 撤单确认框的真实文案因入口而异, 实测两种:
+#   全撤 → 「您确认要撤销已选中的委托吗？」
+#   双击某笔 → 「您是否确定以上撤销买入委托？」+ 标题「撤单确认」
+_CANCEL_CONFIRM_HINTS = ("您确认要撤销", "您是否确定以上撤销", "撤单确认")
+# 这个确认框里还有「改单」按钮, 绝不能点错 —— 只认以「是」开头的
+_CANCEL_YES_PREFIX = "是"
 _BM_CLICK = 0x00F5
+# 点「全撤」这种会弹模态框的按钮必须用 PostMessage!
+# SendMessage 是同步的: 目标窗口过程里跑了模态 DoModal 循环就一直不返回,
+# 我们的调用方(含 TSP 后端线程)会被卡住整整 TRADE_TIMEOUT 秒 —— 实测 60s
+# 超时, 而确认框其实早就弹出来了没人点。
+_BM_CLICK_ASYNC = True
+# 提交时客户端对价格小数位的警告文案(实测 2026-11-13: 价格写成 12.871183 必弹)
+_PRICE_DECIMAL_HINT = "小数部分"
+# 提交时客户端对「价格超出涨跌停」的警告文案(实测 2026-11-16 10:30:
+# 「您输入的价格已超出涨跌停限制: [11.12 - 13.60] 是否继续该笔委托？」)
+# 这种框点「是」= 让客户端把非法价格发出去, 必须点「否」并报错。
+_LIMIT_RANGE_HINT = "涨跌停限制"
 
 
 def _win32():
     import ctypes
 
     return ctypes.windll.user32
+
+
+def _process_exe_of_window(hwnd: int) -> str:
+    """返回某个窗口所属进程的 exe 文件名(小写); 拿不到返回空串。"""
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        user32 = _win32()
+        kernel32 = ctypes.windll.kernel32
+        pid = wt.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wt.DWORD(1024)
+            ok = kernel32.QueryFullProcessImageNameW(
+                handle, 0, buf, ctypes.byref(size)
+            )
+            if not ok:
+                return ""
+            return buf.value.rsplit("\\", 1)[-1].lower()
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 - 非 Windows
+        return ""
+
+
+def _wts_session_flags() -> int | None:
+    """读 WTSINFOEXW.SessionFlags: 0=锁屏, 1=已解锁, None=查不到。
+
+    结构布局(实测 2026-11-14, 232 字节):
+        [0:4]   Level
+        [4:8]   padding(对齐)
+        [8:12]  SessionId
+        [12:16] SessionState  ← 不是 flags!
+        [16:20] SessionFlags
+        [20:]   WinStationName / UserName / DomainName ...
+
+    踩过的坑: 早先按「12:16」读, 读到的是 SessionState(WTSActive=0),
+    于是**解锁后也恒判成锁屏**。正确偏移是 16。
+    """
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        wts = ctypes.WinDLL("wtsapi32")
+        wts.WTSQuerySessionInformationW.restype = wt.BOOL
+        buf = ctypes.c_void_p()
+        size = wt.DWORD(0)
+        ok = wts.WTSQuerySessionInformationW(
+            None, 0xFFFFFFFF, 25, ctypes.byref(buf), ctypes.byref(size)
+        )
+        if not ok or not buf:
+            return None
+        try:
+            raw = ctypes.string_at(buf, size.value)
+        finally:
+            wts.WTSFreeMemory(buf)
+        if len(raw) < 20:
+            return None
+        return int.from_bytes(raw[16:20], "little", signed=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("_wts_session_flags 探测失败: %s", exc)
+        return None
+
+
+def session_locked() -> bool | None:
+    """当前 Windows 会话是否锁屏。True=锁屏, False=已解锁, None=查不到。
+
+    为什么需要判断: 锁屏时前台窗口是 `LockApp.exe`, 任何程序都抢不到前台
+    (实测 `AttachThreadInput` 直接返回 0, SetForegroundWindow 也失败), 于是
+    easytrader 的 `set_focus` 全线失败 —— 报出来是 `SetForegroundWindow` 或
+    「找不到控件」, 用户完全看不出真实原因 (2026-11-14 实测: 锁屏时
+    balance/positions/entrusts 三项全失败)。
+
+    判据(按可靠性排序):
+      1. 前台窗口属于 `LockApp.exe` / `LogonUI.exe` → 锁屏(最可靠);
+      2. 有正常前台窗口 → 没锁屏;
+      3. 拿不到前台时才看 `WTSINFOEXW.SessionFlags`(0=锁屏)。
+    失败返回 None, 调用方不要据此拦截。
+    """
+    try:
+        import ctypes
+
+        user32 = _win32()
+        fg = user32.GetForegroundWindow()
+        if fg:
+            exe = _process_exe_of_window(fg)
+            if exe in ("lockapp.exe", "logonui.exe"):
+                return True
+            if exe:
+                return False
+        flags = _wts_session_flags()
+        if flags is None:
+            return None
+        return flags == 0
+    except Exception as exc:  # noqa: BLE001 - 非 Windows / 老系统
+        logger.info("session_locked 探测失败: %s", exc)
+        return None
 
 
 def _enum_tops() -> list[int]:
@@ -320,6 +448,30 @@ def _enum_tops() -> list[int]:
     def cb(hwnd, _lparam):
         if user32.IsWindowVisible(hwnd):
             out.append(hwnd)
+        return True
+
+    user32.EnumWindows(cb, 0)
+    return out
+
+
+def _enum_tops_all() -> list[int]:
+    """枚举**全部**顶层窗口, 含隐藏/最小化的。
+
+    `_enum_tops()` 只收可见窗口, 但同花顺被重启后, 交易主窗口
+    「网上股票交易系统5.0」可能是隐藏状态 (vis=False)。这种情况下
+    `_enum_tops()` 看不到它, 而 `_app.top_window()` 会退回到那个
+    265x29 的空 `#32770` 提示条 → 之后所有读表全部失败
+    (2026-11-16 客户端升级到 hexin 9.60.90 后实测)。
+    """
+    import ctypes
+    import ctypes.wintypes as wt
+
+    user32 = _win32()
+    out: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def cb(hwnd, _lparam):
+        out.append(hwnd)
         return True
 
     user32.EnumWindows(cb, 0)
@@ -350,16 +502,107 @@ def _win_class(hwnd: int) -> str:
     return buf.value
 
 
-def _win_text(hwnd: int) -> str:
-    # 注意: 跨进程的子控件用 GetWindowTextW 读不到内容 (永远返回空串),
-    # 所以这个只用于读顶层窗口标题, 不能用来回读 Edit 是否填进去。
+def _top_text(hwnd: int) -> str:
+    """读**顶层窗口**标题。
+
+    只用 `GetWindowTextW`, 刻意不发 `WM_GETTEXT`: 顶层窗口的 GetWindowTextW
+    对跨进程是有效的, 而 `SendMessageW` 对**卡住/无响应**的窗口会**无限阻塞**
+    (EnumWindows 遍历全桌面时, 随便一个别的程序的窗口就足以把 broker 线程挂死,
+    2026-11-16 实测)。
+    """
     import ctypes
 
-    n = _win32().GetWindowTextLengthW(hwnd)
+    user32 = _win32()
+    n = int(user32.GetWindowTextLengthW(hwnd) or 0)
     if n <= 0:
         return ""
     buf = ctypes.create_unicode_buffer(n + 2)
-    _win32().GetWindowTextW(hwnd, buf, n + 2)
+    user32.GetWindowTextW(hwnd, buf, n + 2)
+    return buf.value
+
+
+def find_main_windows(title: str = _MAIN_TITLE) -> list[int]:
+    """找出所有标题匹配的交易主窗口 (**含隐藏/最小化**)。
+
+    同花顺偶尔会把主窗口藏起来 (vis=False): 2026-11-16 客户端升级到
+    hexin 9.60.90 后就是这种状态。此时 easytrader 的
+    `pywinauto.Application().top_window()` 会退回到那个 265x29 的空
+    `#32770` 提示条, 后面 `_switch_left_menus` / grid 读取全部失败,
+    报错还是「同花顺界面数据读不到 (通常是没有登录)」, 极易误导。
+    """
+    out: list[int] = []
+    for hwnd in _enum_tops_all():
+        try:
+            # 先比类名 (纯 GetClassNameW, 不阻塞), 再读标题, 尽量少跨进程调用
+            if "Afx" not in _win_class(hwnd):
+                continue
+            if _top_text(hwnd) != title:
+                continue
+        except Exception:  # noqa: BLE001 - 窗口随时可能消失
+            continue
+        out.append(hwnd)
+    return out
+
+
+def ensure_main_window_visible(title: str = _MAIN_TITLE) -> int:
+    """主窗口若被隐藏/最小化就还原并提到前台; 返回 window handle (找不到返回 0)。
+
+    为什么要自己做: GUI 自动化必须有一个**可见**的主窗口, 否则
+    pywinauto 找不到菜单树和表格控件。用户不该被要求「手动把窗口点出来」
+    —— 代码能自己还原就自己还原 (实测 SW_RESTORE + BringWindowToTop 有效)。
+    """
+    hwnds = find_main_windows(title)
+    if not hwnds:
+        return 0
+    user32 = _win32()
+    hwnd = hwnds[0]
+    try:
+        iconic = bool(user32.IsIconic(hwnd))
+        visible = bool(user32.IsWindowVisible(hwnd))
+        if iconic or not visible:
+            logger.info(
+                "live trader: 交易主窗口隐藏中 (hwnd=%s visible=%s iconic=%s), 自动还原",
+                hwnd,
+                visible,
+                iconic,
+            )
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            time.sleep(0.35)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.25)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("live trader: 还原交易主窗口失败 (%s)", exc)
+    return hwnd
+
+
+def _win_text(hwnd: int) -> str:
+    """读窗口文本。
+
+    顶层窗口: `GetWindowTextW` 正常。
+    跨进程子控件: `GetWindowTextW` **永远返回空串** —— 必须往对方线程发
+    `WM_GETTEXT` 才拿得到。之前用前者判断「验证码框是否存在」, 结果
+    `find_captcha_dialog()` 恒返回 0: 验证码框从来没被识别、从来没被关掉,
+    读表就一直失败。这里先走 SendMessageW(WM_GETTEXT), 失败再回落 GetWindowTextW。
+    """
+    import ctypes
+
+    user32 = _win32()
+    # SendMessageW(WM_GETTEXTLENGTH/WM_GETTEXT) 会被投递到所属线程, 跨进程有效
+    try:
+        n = int(user32.SendMessageW(hwnd, 0x000E, 0, 0))  # WM_GETTEXTLENGTH
+        if n > 0:
+            buf = ctypes.create_unicode_buffer(n + 2)
+            user32.SendMessageW(hwnd, 0x000D, n + 1, buf)  # WM_GETTEXT
+            if buf.value:
+                return buf.value
+    except Exception:  # noqa: BLE001
+        pass
+    n = user32.GetWindowTextLengthW(hwnd)
+    if n <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(n + 2)
+    user32.GetWindowTextW(hwnd, buf, n + 2)
     return buf.value
 
 
@@ -386,6 +629,41 @@ def _child_by_cid(hwnd: int, cid: int) -> int:
     for kid in _enum_children(hwnd):
         if user32.GetDlgCtrlID(kid) == cid:
             return kid
+    return 0
+
+
+def _child_by_cid_visible(hwnd: int, cid: int, cls: str = "") -> int:
+    """在 `hwnd` 的**直接子级**里找 control_id 匹配且可见的控件。
+
+    同花顺把多个页面都塞在主窗口下, 同一个 control_id 会命中好几个控件
+    (例如 1006 Button 有「确定」×2 隐藏 + 「买入」可见)。pywinauto 的
+    `child_window(control_id=...)` 匹配到多个就抛 ElementAmbiguousError,
+    匹配到隐藏的就在用的时候失败 —— 所以这里只认「可见」的那个。
+    """
+    user32 = _win32()
+    for kid in _enum_children(hwnd):
+        if user32.GetDlgCtrlID(kid) != cid:
+            continue
+        if cls and _win_class(kid) != cls:
+            continue
+        if not user32.IsWindowVisible(kid):
+            continue
+        return kid
+    return 0
+
+
+def _find_visible_child_deep(hwnd: int, cid: int, cls: str = "", depth: int = 3) -> int:
+    """递归找可见控件 (下单表单嵌在子容器里, 不止一层)。"""
+    hit = _child_by_cid_visible(hwnd, cid, cls)
+    if hit or depth <= 1:
+        return hit
+    user32 = _win32()
+    for kid in _enum_children(hwnd):
+        if not user32.IsWindowVisible(kid):
+            continue
+        hit = _find_visible_child_deep(kid, cid, cls, depth - 1)
+        if hit:
+            return hit
     return 0
 
 
@@ -423,6 +701,273 @@ def dismiss_captcha(dlg: int) -> bool:
     return True
 
 
+def _visible_dialogs() -> list[int]:
+    """枚举当前所有可见的 `#32770` 对话框 hwnd。
+
+    只用 EnumWindows + IsWindowVisible, 不碰 pywinauto 的 descendants()
+    (在本机会挂死)。
+    """
+    import win32gui
+
+    out: list[int] = []
+
+    def cb(hwnd, _param):
+        try:
+            if win32gui.IsWindowVisible(hwnd) and _win_class(hwnd) == "#32770":
+                out.append(hwnd)
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        win32gui.EnumWindows(cb, None)
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+# 提交后可能弹出的「确认类」按钮文本白名单。只点这些, 绝不点「否/取消」。
+_CONFIRM_TEXTS = ("是(&Y)", "是", "确定", "确认", "继续", "OK")
+_CONFIRM_CIDS = (6, 1)  # 6 = 是(&Y), 1 = 确定
+
+# 「与本次操作无关的提示框」——启动期告警(如「重新连接所有ABOSS中间件失败」)、
+# 公告、软件更新之类。这类框会**一直挂在最前面**挡住后续所有 GUI 操作, 表现为
+# 读表 60 秒超时、下单报「找不到提交按钮」, 但客户端本身完全正常。实测踩过:
+# 一个 ABOSS 错误框在客户端上挂了十几分钟, 期间 /account 报 409、
+# 真实下单报「下单页找不到可用的提交按钮」, 点掉「确定」后立刻一切正常。
+# 判定为「无关」的依据是**不含**下面这些关键词 (验证码/价格/撤单/委托都要放行,
+# 因为它们必须由各自的处理逻辑处置, 不能被这里盲点掉)。
+_NOISE_PASS_KEYWORDS = (
+    "验证码", "小数部分", "撤", "委托", "买入", "卖出", "确认下单", "成交",
+    "资金不足", "不足", "风险", "警示",
+    # 失败/错误类必须先放行, 交给 find_fatal_dialog 判死。
+    # 教训(2026-11-13 23:20): 「提交失败：重新连接所有ABOSS中间件失败」这个框
+    # 只含「提交失败」不含上面任何词, 于是被当噪声点掉 —— 错误被静默吞掉,
+    # 上层以为下单成功, 实际委托根本没发出去。失败框必须能被看到。
+    "失败", "错误",
+)
+_NOISE_BUTTON_TEXTS = ("确定", "OK", "关闭", "知道了")
+
+# 提交失败类的提示框: 一旦出现就说明这笔委托**没有被受理**, 必须报错给用户,
+# 绝不能当成「已下单」继续往下走。
+#
+# 判据收窄到「失败 / 错误」两词, **刻意不含「异常」**。
+# 教训(2026-11-14 08:06): 客户端启动时会挂一个旧告警框
+# 「确定 | 立即重启 | 查询当前委托 | 通讯异常，请稍候重试! | 前往普通下单」,
+# 它既不是本笔委托的失败, 也不阻断后续操作。原先把「异常」算进失败关键词,
+# 于是点完「买入」先撞上这个旧框就抛错退出 —— **根本没有去点委托确认的
+# 「是」**, 委托自然一条也不产生, 报错文案还是那个旧框的乱码, 极易误导。
+_FATAL_HINTS = ("失败", "错误")
+# 报警框里除了「失败」还常常带这些词, 用来二次确认(避免把「撤单失败」以外的
+# 正常提示误判)。
+_FATAL_ACK_TEXTS = ("确定", "OK", "关闭", "知道了")
+
+
+def _is_noise_dialog(dlg: int) -> bool:
+    """判断这个对话框是否「与操作无关的提示框」(可以安全点掉)。"""
+    texts = " ".join(_win_text(k) for k in _enum_children(dlg))
+    if not texts.strip():
+        # 读不到文本的框不碰 (可能是还没绘制完的验证码框)
+        return False
+    return not any(kw in texts for kw in _NOISE_PASS_KEYWORDS)
+
+
+def _decode_garbled(text: str) -> str:
+    """尽量把同花顺「UTF-8 字节被按 GBK 渲染」的乱码还原成中文。
+
+    这个客户端的提示框会把 UTF-8 文本当 GBK 显示, 于是「重新连接所有ABOSS
+    中间件失败」显示成「閲嶆柊杩炴帴鎵€鏈堿BOSS涓棿浠跺け璐ワ紝...」。
+    还原方式: 按 gb18030 编回字节, 再按 utf-8 解。前面的中文前缀(如
+    「提交失败：」)本身是可读的, 只还原冒号后面那一段。
+
+    注意: 客户端渲染时会把个别多字节序列截断(实测「所」的 e6 89 80 变成
+    e6 89 a2 e3), 所以严格解码必失败 —— 先试严格, 再退 `errors="ignore"`
+    丢掉坏字节。丢掉的只有个别字, 主体信息仍可读, 足以判断原因。
+    """
+
+    def _one(seg: str) -> str | None:
+        try:
+            raw = seg.encode("gb18030", errors="strict")
+        except Exception:  # noqa: BLE001
+            return None
+        for enc in ("utf-8", "gb18030"):
+            for errors in ("strict", "ignore"):
+                try:
+                    out = raw.decode(enc, errors=errors)
+                except Exception:  # noqa: BLE001
+                    continue
+                if out and out != seg:
+                    return out
+        return None
+
+    for sep in ("：", ":"):
+        if sep in text:
+            head, _, tail = text.partition(sep)
+            got = _one(tail.strip())
+            if got:
+                return f"{head}{sep}{got}"
+    got = _one(text)
+    return got or text
+
+
+def find_fatal_dialog() -> tuple[int, str]:
+    """找「操作失败」类提示框, 返回 (hwnd, 原文); 没有则 (0, '')。
+
+    同花顺在柜台/中间件不可用时会弹 `#32770`, 正文形如
+    「提交失败：重新连接所有ABOSS中间件失败，请确认参数配置正确。」
+    (该客户端把 UTF-8 字节按 GBK 渲染, 抓到的是乱码, 但「失败」两字仍是明文可判)。
+
+    这类框出现 = 委托没有被受理。**绝不能点掉就当没事**, 必须让调用方抛错。
+    """
+    for dlg in _visible_dialogs():
+        kids = _enum_children(dlg)
+        texts = " ".join(_win_text(k) for k in kids)
+        if not texts.strip():
+            continue
+        if not any(hint in texts for hint in _FATAL_HINTS):
+            continue
+        # 撤单确认/验证码/价格警告有各自的处理路径, 不算失败
+        if any(kw in texts for kw in ("验证码", "小数部分", "确认要撤销", "是否确定以上")):
+            continue
+        return dlg, texts.strip()
+    return 0, ""
+
+
+def dismiss_fatal_dialog(dlg: int) -> None:
+    """点掉失败提示框的「确定」, 让客户端回到可用状态(错误已由调用方抛出)。"""
+    user32 = _win32()
+    for kid in _enum_children(dlg):
+        if _win_class(kid) != "Button" or not user32.IsWindowVisible(kid):
+            continue
+        if _win_text(kid).strip() in _FATAL_ACK_TEXTS:
+            user32.PostMessageW(kid, _BM_CLICK, 0, 0)
+            time.sleep(0.3)
+            return
+
+
+def dismiss_noise_dialogs() -> int:
+    """点掉挡路的无关提示框, 返回处理数量。绝不碰验证码/价格/委托类对话框。
+
+    为什么需要它: 同花顺启动时若有个中间件连不上, 会弹一个只有「确定」的
+    模态框。这个框不会自己消失, 也不影响客户端内部状态, 但它抢着前台且覆盖
+    在页面上 —— pywinauto 随后去找控件就会找到错误的东西/超时。用户看到的是
+    「点连接没反应」「下单失败」, 实际只是这个告警没关。
+    """
+    handled = 0
+    for dlg in _visible_dialogs():
+        if not _is_noise_dialog(dlg):
+            continue
+        btn = 0
+        for kid in _enum_children(dlg):
+            if _win_class(kid) != "Button" or not _win32().IsWindowVisible(kid):
+                continue
+            text = _win_text(kid).strip()
+            if text in _NOISE_BUTTON_TEXTS:
+                btn = kid
+                break
+        if not btn:
+            continue
+        # 用 PostMessage: 点「确定」的窗口过程里可能跑模态循环,
+        # SendMessage 会永远不返回 (撤单「全撤」时踩过同一个坑)。
+        _win32().PostMessageW(btn, _BM_CLICK, 0, 0)
+        handled += 1
+        time.sleep(0.3)
+    if handled:
+        logger.info("live trader: 已关闭 %d 个挡路的提示框", handled)
+    return handled
+
+
+def _confirm_button_of(dlg: int) -> int:
+    """在对话框里找「确认」类按钮, 返回 hwnd (0 = 不该点/没找到)。
+
+    优先按 cid 找 (6=是, 1=确定), 逐个校验文本落在白名单里才认;
+    cid 匹配不到再按可见按钮文本扫一遍。**「否(&N)」cid=7 永远不在白名单。**
+    """
+    user32 = _win32()
+    kids = _enum_children(dlg)
+    # 1) 按 cid 精确找, 再校验文本
+    for cid in _CONFIRM_CIDS:
+        for kid in kids:
+            if user32.GetDlgCtrlID(kid) != cid:
+                continue
+            if not user32.IsWindowVisible(kid):
+                continue
+            text = _win_text(kid).strip()
+            if any(t in text for t in _CONFIRM_TEXTS):
+                return kid
+    # 2) 按文本兜底扫可见 Button
+    for kid in kids:
+        if _win_class(kid) != "Button" or not user32.IsWindowVisible(kid):
+            continue
+        text = _win_text(kid).strip()
+        if text and any(text.startswith(t) or text == t for t in _CONFIRM_TEXTS):
+            return kid
+    return 0
+
+
+def auto_confirm_dialogs(rounds: int = 3, wait: float = 1.2) -> int:
+    """处置客户端弹出的模态提示框, 返回处理掉的数量。
+
+    分三类:
+
+    * **价格格式警告**(含「小数部分」): 点「否(&N)」取消本次提交并
+      抛 `BrokerError`。因为点「是」等于让客户端用非标准价格发单,
+      宁可失败也不能错发。
+    * **超出涨跌停**(含「涨跌停限制」): 同上, 点「否」并抛错。实测
+      2026-11-16 10:30: 把试探价压到限价下方 15%(10.06, 区间
+      [11.12-13.60]) 后, 客户端弹的正是这个框。
+    * 其它确认框(如撤单页的「是(Y)/否(N)」、提交后的小提示): 点「是(&Y)」
+      /「确定」放行。
+
+    **所有点击一律用 `PostMessageW`**, 不用 `SendMessageW` —— 点了「是」的
+    窗口过程里会再跑一次模态 `DoModal`(发起真正的委托提交), 同步 SendMessage
+    因此永不返回, 整个 broker 线程会卡满 `TRADE_TIMEOUT` 60 秒, 而确认框
+    其实早就弹出来没人管。撤单页「全撤」踩过同一个坑。
+
+    只点白名单里的确认按钮, 绝不点其它破坏性按钮。
+    """
+    handled = 0
+    for _ in range(rounds):
+        hit = 0
+        for dlg in _visible_dialogs():
+            texts = " ".join(_win_text(k) for k in _enum_children(dlg))
+            if _PRICE_DECIMAL_HINT in texts:
+                cancel = _child_by_cid(dlg, _CID_BTN_CANCEL)
+                if cancel:
+                    _win32().PostMessageW(cancel, _BM_CLICK, 0, 0)
+                raise BrokerError(
+                    "同花顺提示「委托价格的小数部分应为 2 位」, 本次已取消提交。"
+                    "请检查传入的价格是否超过了该证券允许的小数位"
+                    " (股票 2 位、场内基金 3 位)。"
+                )
+            if _LIMIT_RANGE_HINT in texts:
+                cancel = _child_by_cid(dlg, _CID_BTN_CANCEL)
+                if cancel:
+                    _win32().PostMessageW(cancel, _BM_CLICK, 0, 0)
+                # 只取真正那句提示(含关键词的那个 Static), 不要把按钮文本一起拼进去
+                detail = ""
+                for kid in _enum_children(dlg):
+                    t = _win_text(kid)
+                    if _LIMIT_RANGE_HINT in t:
+                        detail = t
+                        break
+                raise BrokerError(
+                    "同花顺提示「%s」, 本次已取消提交。请把价格改到涨跌停区间内再试。"
+                    % " ".join(detail.split())[:160]
+                )
+            btn = _confirm_button_of(dlg)
+            if btn:
+                _win32().PostMessageW(btn, _BM_CLICK, 0, 0)
+                handled += 1
+                hit += 1
+                time.sleep(0.4)
+        if not hit:
+            break
+        time.sleep(wait)
+    if handled:
+        logger.info("live trader: 已自动处置 %d 个提示框", handled)
+    return handled
+
+
 def fill_with_attach(hwnd: int, text: str) -> bool:
     """把文字打进别的进程里的输入框。
 
@@ -451,11 +996,63 @@ def fill_with_attach(hwnd: int, text: str) -> bool:
         import time
 
         time.sleep(0.15)
-        pywinauto.keyboard.SendKeys("^a{DEL}", pause=0.05)
+        pywinauto.keyboard.send_keys("^a{DEL}", pause=0.05)
         time.sleep(0.1)
-        pywinauto.keyboard.SendKeys(text, pause=0.08, with_spaces=False)
+        pywinauto.keyboard.send_keys(text, pause=0.08, with_spaces=False)
         time.sleep(0.25)
         return True
+    finally:
+        if attached:
+            user32.AttachThreadInput(cur_tid, tgt_tid, False)
+
+
+_EM_SETSEL = 0x00B1
+_WM_CLEAR = 0x0303
+_WM_CHAR = 0x0102
+
+
+def fill_by_message(hwnd: int, text: str) -> bool:
+    """用 Win32 消息「清空 + 重写」另一个进程的输入框。
+
+    为什么不能用 `^a{DEL}`: 同花顺的下单输入框是 MFC 自绘 Edit, `^a{DEL}` 在它
+    上面完全不生效, 于是新值只是**追加**在旧值后面 —— 实测连输两次得
+    `12.871183`, 客户端随即弹「委托价格的小数部分应为 2 位」的模态框, 提交
+    卡在那儿, 结果就是 `trade()` 返回 ok 但一条委托都没有。
+
+    可行做法(逐轮截图 OCR 校验过):
+      `EM_SETSEL(0, -1)` 全选 → `WM_CLEAR` 删掉 → 逐字符 `WM_CHAR` 写入。
+    实测 `11118  --M1--> 1183 --M2(9.87)--> 987 --M3--> 1183`, 能覆盖也能清空。
+
+    跨进程 `WM_GETTEXT` 对本客户端读不到文本(返回空串), 所以这里不回读校验,
+    校验放在调用方(价格/数量填完后由客户端自己的「金额」框体现)。
+    """
+    import ctypes
+
+    user32 = _win32()
+    kernel32 = ctypes.windll.kernel32
+    if not hwnd or not user32.IsWindow(hwnd):
+        return False
+    cur_tid = kernel32.GetCurrentThreadId()
+    tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+    attached = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True)) if tgt_tid else False
+    try:
+        if attached:
+            parent = user32.GetParent(hwnd) or hwnd
+            user32.SetForegroundWindow(parent)
+            user32.SetFocus(hwnd)
+            time.sleep(0.12)
+        user32.SendMessageW(hwnd, _EM_SETSEL, 0, -1)
+        time.sleep(0.04)
+        user32.SendMessageW(hwnd, _WM_CLEAR, 0, 0)
+        time.sleep(0.12)
+        for ch in text:
+            user32.SendMessageW(hwnd, _WM_CHAR, ord(ch), 0)
+            time.sleep(0.03)
+        time.sleep(0.18)
+        return True
+    except Exception as exc:  # noqa: BLE001 - 尽力而为, 失败由调用方兜底
+        logger.info("fill_by_message 失败 (%s): %s", hwnd, exc)
+        return False
     finally:
         if attached:
             user32.AttachThreadInput(cur_tid, tgt_tid, False)
@@ -509,9 +1106,13 @@ def pass_captcha(max_tries: int = 5) -> bool:
             continue
 
         logger.info("captcha try %d: %s", attempt, code)
-        # 填框必须「先挂输入队列再敲键」: set_text/WM_SETTEXT 对同花顺这个 Edit
-        # 实测无效 (它是自绘输入框), 而直接 SetFocus 是线程局部的、必失败。
-        fill_with_attach(edit, code)
+        # 填框必须「先清空再写」: 同花顺这个 Edit 也是 MFC 自绘控件,
+        # `set_text` / `WM_SETTEXT` / `^a{DEL}` 实测全部无效或只追加,
+        # 于是第二次尝试会把新验证码拼在旧的后面 → 永远验证码错误。
+        # fill_by_message 的 EM_SETSEL+WM_CLEAR+WM_CHAR 是逐轮截图 OCR
+        # 校验过的唯一可靠写法 (价格框就是这么修好的)。
+        if not fill_by_message(edit, code):
+            fill_with_attach(edit, code)
         # 提交
         _win32().SendMessageW(ok_btn, _BM_CLICK, 0, 0)
         time.sleep(1.2)
@@ -548,6 +1149,42 @@ def _read_clipboard(retries: int = 5) -> str:
             logger.warning("clipboard read failed: %s", exc)
             time.sleep(0.3)
     return ""
+
+
+def _clear_clipboard() -> None:
+    """清空剪贴板。
+
+    不清的话, 这一次读表的失败会读到「上一次读表成功时留下的表格」, 于是
+    明明当前页没数据也会被判成有数据 (或者反过来把上一页的列当本页的列)。
+    """
+    try:
+        import win32clipboard
+
+        win32clipboard.OpenClipboard()
+        try:
+            win32clipboard.EmptyClipboard()
+        finally:
+            win32clipboard.CloseClipboard()
+    except Exception as exc:  # noqa: BLE001 - 剪贴板被别人占着时忽略
+        logger.info("clear clipboard failed: %s", exc)
+
+
+def _wait_clipboard(min_len: int = 8, timeout: float = 6.0) -> str:
+    """轮询等剪贴板出现**有内容**的文本。
+
+    同花顺收到复制消息后是异步往剪贴板写数据的: 立刻读往往是空串, easytrader
+    原版只读一次就判失败, 于是把正常的表当成「没有数据」。这里等到有内容为止。
+    """
+    import time
+
+    deadline = time.time() + max(0.5, timeout)
+    last = ""
+    while time.time() < deadline:
+        last = _read_clipboard(retries=1)
+        if len(last) >= min_len:
+            return last
+        time.sleep(0.25)
+    return last
 
 
 def build_grid_strategy(
@@ -601,6 +1238,8 @@ def build_grid_strategy(
             grid = self._get_grid(control_id)
             last_error: Exception | None = None
             for attempt in range(1, 5):
+                # 清空剪贴板: 否则会读到上一次（别的页面）的残留数据
+                _clear_clipboard()
                 grid.post_message(win32defines.WM_COMMAND, 0xE122, 0)
                 time.sleep(wait_after_copy)
                 try:
@@ -610,7 +1249,9 @@ def build_grid_strategy(
                 except BrokerError as exc:
                     last_error = exc
                     break
-                content = _read_clipboard()
+                # 同花顺是「异步」填剪贴板的: 刚发完复制消息时剪贴板往往是空的,
+                # 原版只读一次就判失败。这里轮询等它真正有内容 (总预算 6 秒)。
+                content = _wait_clipboard(min_len=8, timeout=6.0)
                 rows = self._format_grid_data(content)
                 if not rows:
                     logger.warning(
@@ -740,6 +1381,15 @@ def _gui_error(action: str, exc: Exception) -> "BrokerError":
             f"{action}失败: 同花顺弹出了验证码窗口, 但本机缺少 OCR 组件。"
             "请把同花顺窗口点出来、手动关掉验证码弹窗后重试"
         )
+    if "not a vaild window handle" in text or "InvalidWindowHandle" in text:
+        return BrokerError(
+            f"{action}失败: 同花顺界面正在重建 (切页/弹框), 控件句柄已失效。请稍后重试"
+        )
+    if "1003" in text and "ComboBox" in text:
+        return BrokerError(
+            f"{action}失败: 没有找到同花顺的「买入/卖出」下单页面。"
+            "请确认客户端停在可交易状态 (已登录、非查询页), 稍后重试"
+        )
     return BrokerError(f"{action}失败: {text}")
 
 
@@ -818,6 +1468,179 @@ class LiveBroker:
 
         gs.expect(columns, _renav)
 
+    def _patch_trade_ops(self, user) -> None:
+        """替换 easytrader 里两处按老版同花顺写死的下单逻辑。
+
+        实测(2026-11-13, 同花顺 5.0 新版):
+
+        1. `_set_stock_exchange_type` 找 `control_id=1003` 的 ComboBox —— 那个
+           控件挂在**查询页**的容器下(父 hwnd 329000)且 `IsWindowVisible=False`,
+           买入页根本不用它; 新版客户端在「证券代码」框输入代码后会自动切市场。
+           于是 easytrader 每笔下单都抛
+           `ElementNotFoundError {'control_id': 1003, 'class_name': 'ComboBox'}`。
+           实测把这一步换成 no-op 后 `_set_trade_params` 0.31 秒通过。
+
+        2. `_submit_trade` 找 `control_id=1006` 的 Button —— 全局有 3 个:
+           两个隐藏的「确定」+ 一个可见的「买入」, pywinauto 抛
+           `ElementAmbiguousError`。这里只认可见的那个。
+
+        两处都做成实例级方法替换, 不动 site-packages。
+        """
+
+        def _main_hwnd() -> int:
+            title = getattr(self, "_main_title", None)
+            main = user._app.window(title=title) if title else user._app.top_window()
+            return main.wrapper_object().handle
+
+        def _wait_visible(cid: int, cls: str, timeout: float = 4.0) -> int:
+            """轮询等某个**可见**控件出现, 返回 hwnd (0 = 超时)。"""
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                try:
+                    hwnd = _find_visible_child_deep(_main_hwnd(), cid, cls)
+                except Exception:  # noqa: BLE001
+                    hwnd = 0
+                if hwnd:
+                    return hwnd
+                time.sleep(0.1)
+            return 0
+
+        def _set_exchange_smart(ttype: str) -> None:
+            """有可见的交易所下拉框就选, 没有就交给客户端自动识别。"""
+            try:
+                hwnd = _find_visible_child_deep(_main_hwnd(), 1003, "ComboBox")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("live trader: 取主窗口失败, 跳过市场切换 (%s)", exc)
+                return
+            if not hwnd:
+                # 新版布局: 输了代码就自动切市场, 这一步不需要做
+                logger.info("live trader: 下单页无交易所下拉框(新版布局), 交给客户端自动识别市场")
+                return
+            try:
+                from pywinauto.controls.hwndwrapper import HwndWrapper
+
+                combo = HwndWrapper(hwnd)
+                texts = combo.texts()
+                for i, text in enumerate(texts):
+                    if i == 0 and str(ttype).strip() == str(text).strip():
+                        return
+                    if str(ttype).strip() == str(text).strip():
+                        combo.select(i - 1)
+                        return
+                logger.warning("live trader: 交易所下拉框没有 %r (候选 %s)", ttype, texts)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("live trader: 切换市场失败, 交给客户端自动识别 (%s)", exc)
+
+        def _set_trade_params_smart(security, price, amount) -> None:
+            """自己填下单表单。
+
+            比 easytrader 原版多两件事:
+            1. 只认**可见**控件 (同 ID 的隐藏控件会害死 child_window);
+            2. 输入证券代码后客户端会**异步重建**价格/数量输入框, 原版只 wait(0.1)
+               立刻就找 → `ElementNotFoundError {'control_id': 1033}`。这里轮询等。
+            """
+            from pywinauto.controls.hwndwrapper import HwndWrapper
+
+            code = security[-6:]
+
+            hwnd_code = _wait_visible(1032, "Edit", 4.0)
+            if not hwnd_code:
+                raise BrokerError("下单页找不到「证券代码」输入框, 请确认客户端停在买入/卖出页面")
+            _fill(HwndWrapper(hwnd_code), code)
+
+            # 输入代码后表单重建: 等价格/数量框真正可用再填
+            deadline = time.time() + 5.0
+            hwnd_price = hwnd_qty = 0
+            while time.time() < deadline:
+                hwnd_price = _find_visible_child_deep(_main_hwnd(), 1033, "Edit")
+                hwnd_qty = _find_visible_child_deep(_main_hwnd(), 1034, "Edit")
+                if hwnd_price and hwnd_qty:
+                    break
+                time.sleep(0.1)
+            if not hwnd_price or not hwnd_qty:
+                raise BrokerError("下单页的「价格/数量」输入框没有出现, 请稍后重试")
+
+            import easyutils
+
+            _fill(HwndWrapper(hwnd_price), str(easyutils.round_price_by_code(price, code)))
+            _fill(HwndWrapper(hwnd_qty), str(int(amount)))
+
+        def _fill(ctrl, text: str) -> None:
+            """原子地「清空 + 重写」输入框。
+
+            实测(2026-11-13, 逐轮截图 OCR 校验): 同花顺新版下单页的价格框会
+            **预填**上一个值(如 12.87 / 11.83), 而 `^a{DEL}` 在这个 MFC 自绘
+            Edit 上**完全不生效**, `set_edit_text` 更是毫无作用, `type_keys` 只会
+            **追加** —— 于是价格变成 `12.871183`、`11.11831183`, 提交时客户端弹
+            「委托价格的小数部分应为 2 位，是否继续？」的模态框, 脚本卡死, 委托
+            一条也不产生。
+
+            唯一可靠写法是 Win32 消息(见 `fill_by_message`):
+            `EM_SETSEL(0,-1)` 全选 → `WM_CLEAR` → 逐字符 `WM_CHAR`。
+            实测 `11118 → 1183 → 987 → 1183`, 既能清空也能覆盖。
+            """
+            hwnd = _handle_of(ctrl)
+            if fill_by_message(hwnd, text):
+                return
+            # 兜底: 消息发送失败(极罕见)时才退回键盘写法, 且先尝试清空
+            logger.info("live trader: fill_by_message 回退到键盘输入 (%s)", text)
+            if fill_with_attach(hwnd, text):
+                time.sleep(0.05)
+                return
+            if getattr(user, "_editor_need_type_keys", False):
+                ctrl.select()
+                ctrl.type_keys("^a{DEL}")
+                ctrl.type_keys(text)
+            else:
+                ctrl.select()
+                ctrl.set_edit_text(text)
+            time.sleep(0.05)
+
+        def _submit_click() -> None:
+            """点当前表单里**可见**的提交按钮, 并顺手确认客户端弹出的提示框。
+
+            实测(2026-11-13): 价格被畸形写入(如 `12.871183`)时, 客户端会弹
+            `#32770` 模态框「委托价格的小数部分应为 2 位，是否继续？」(是/否)。
+            easytrader 自带的 TradePopDialogHandler 只认特定文案, 这个框它不认,
+            于是点完提交就**卡在模态框上** —— 外层线程等它消失、委托一条也没产生,
+            表现成「trade() 返回 ok 但 entrust_no=None」。
+            这里点完提交后主动扫一遍可见 `#32770`, 只点「是(&Y)」和「确定」这类
+            确认按钮, 绝不点「否」「取消」以外的破坏性动作。
+            """
+            hwnd = _find_visible_child_deep(_main_hwnd(), 1006, "Button")
+            if not hwnd:
+                raise BrokerError("下单页找不到可用的提交按钮, 请确认客户端停在买入/卖出页面")
+            from pywinauto.controls.hwndwrapper import HwndWrapper
+
+            HwndWrapper(hwnd).click()
+            time.sleep(0.6)
+            # 先看有没有「提交失败」框 —— 有就说明这笔委托根本没被受理,
+            # 必须报错。实测(2026-11-13 23:20): 柜台/中间件不可用时客户端弹
+            # 「提交失败：重新连接所有ABOSS中间件失败，请确认参数配置正确。」,
+            # 如果把它当噪声点掉, 上层会以为下单成功(委托表里一条也没有)。
+            dlg, text = find_fatal_dialog()
+            if dlg:
+                readable = _decode_garbled(text)
+                dismiss_fatal_dialog(dlg)
+                raise BrokerError(f"客户端提交被拒: {readable}")
+            auto_confirm_dialogs()
+            # 委托确认框是「是/否」两段式: 上面已点「是」, 这里再查一次失败框
+            dlg, text = find_fatal_dialog()
+            if dlg:
+                readable = _decode_garbled(text)
+                dismiss_fatal_dialog(dlg)
+                raise BrokerError(f"客户端提交被拒: {readable}")
+
+        def _auto_confirm_dialogs(rounds: int = 3, wait: float = 1.2) -> int:
+            return auto_confirm_dialogs(rounds=rounds, wait=wait)
+
+        try:
+            user._set_stock_exchange_type = _set_exchange_smart
+            user._set_trade_params = _set_trade_params_smart
+            user._submit_trade = _submit_click
+        except Exception as exc:  # pragma: no cover - 实例不可写时放弃
+            logger.warning("live trader: 下单补丁未能安装 (%s)", exc)
+
     def _do_connect(self):
         try:
             import easytrader
@@ -826,6 +1649,10 @@ class LiveBroker:
         user = easytrader.use("ths")
         # 必须在 connect 之前装好: connect 本身就要抢焦点
         install_foreground_shim()
+        # 客户端启动时若某个中间件连不上, 会弹一个只有「确定」的告警框并一直挂着。
+        # 它不影响客户端内部状态, 但会挡在最前面让 pywinauto 找错控件/超时 ——
+        # 先点掉再连, 否则后续读账户会误报「数据读不到」(2026-11-13 实测)。
+        dismiss_noise_dialogs()
         # 同花顺把「程序拷贝表格」当成风险操作, 每次读持仓/委托都会弹验证码框,
         # 并把剪贴板塞成诱饵串。easytrader 自带「截图 → OCR → 填框 → 回车」的
         # 自动过验证码流程, 但它的 OCR 只走 pytesseract (需要外部 tesseract.exe)。
@@ -837,6 +1664,10 @@ class LiveBroker:
             user.grid_strategy = build_grid_strategy()
         except Exception as exc:  # pragma: no cover - 版本差异时退回默认
             logger.warning("live trader: 自建 grid 策略不可用, 用默认 (%s)", exc)
+        # 客户端被重启/升级后, 交易主窗口可能是隐藏的; 必须先还原,
+        # 否则 connect 会把那个 265x29 的空 #32770 当成主窗口 (2026-11-16 实测)。
+        if not ensure_main_window_visible():
+            logger.warning("live trader: 没找到可见的交易主窗口, 继续尝试连接")
         try:
             user.connect(self.exe_path)
         except Exception as exc:
@@ -844,10 +1675,23 @@ class LiveBroker:
                 f"连接同花顺失败: {exc}。请确认 xiadan.exe 已启动并已登录"
             ) from exc
         self._user = user
+        # connect 之后 easytrader 的 _main / _main_title 可能指向那个空 #32770,
+        # 这里按真实主窗口 handle 重新钉一次, 并确保标题正确。
+        try:
+            hwnd = ensure_main_window_visible()
+            if hwnd:
+                user._main = user._app.window(handle=hwnd)
+                user._main_title = _top_text(hwnd) or "网上股票交易系统5.0"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("live trader: connect 后重新钉主窗口失败 (%s)", exc)
         try:
             self._main_title = user.main.window_text()
         except Exception:
             self._main_title = None
+        if not self._main_title:
+            self._main_title = "网上股票交易系统5.0"
+        # 新版同花顺改了「买入/卖出」页布局, 把 easytrader 写死的两处老逻辑替换掉
+        self._patch_trade_ops(user)
         from app.market_time import cn_now
 
         self._connected_at = cn_now().strftime("%Y-%m-%d %H:%M:%S")
@@ -886,12 +1730,84 @@ class LiveBroker:
             raise BrokerError("尚未连接同花顺客户端, 请先点「连接」")
         return self._user
 
+    # GUI 抖动类异常: 重试一次通常就过 (页面正在重建 / 句柄失效 / 控件还没画出来)
+    _RETRYABLE = (
+        "not a vaild window handle",
+        "InvalidWindowHandle",
+        "ElementNotFoundError",
+        "ElementAmbiguousError",
+        "not responding",
+        "timed out",
+        "TimeoutError",
+    )
+
+    def _reset_gui_state(self, user) -> None:
+        """清掉 easytrader 内部缓存的控件句柄, 让它下次重新查找。
+
+        真因: `clienttrader._get_left_menus_handle` 挂了 `@lru_cache()`, 缓存的是
+        左侧菜单树的控件句柄。同花顺在切页/过验证码/弹框后会重建界面, 旧句柄
+        变成野指针 → 抛 `InvalidWindowHandle: Handle 3412398 is not a vaild window
+        handle`, 之后所有 _switch_left_menus 都失败。清缓存即可自愈。
+        """
+        try:
+            user._get_left_menus_handle.cache_clear()
+        except Exception:  # pragma: no cover - 版本差异
+            pass
+        # _main 是「当前最上层窗口」的延迟规格, 弹框后可能漂到别处, 重新钉回主窗口。
+        # 优先按 handle 钉死: 客户端重启/窗口重现后 handle 会变, 但 title 可能
+        # 同时存在多个同名窗口 (主窗口 + 隐藏的副本), 按 title 取可能取错。
+        try:
+            hwnd = ensure_main_window_visible()
+            if hwnd:
+                user._main = user._app.window(handle=hwnd)
+            else:
+                title = getattr(user, "_main_title", None) or self._main_title
+                if title:
+                    user._main = user._app.window(title=title)
+                else:
+                    user._main = user._app.top_window()
+        except Exception:  # pragma: no cover
+            pass
+
+    def _gui_call(self, action: str, fn, *args, **kwargs):
+        """执行一次 GUI 操作; 命中抖动类异常时复位界面状态并重试一次。
+
+        每次调用前先清一次挡路的无关提示框 (见 dismiss_noise_dialogs 的说明):
+        同花顺会在最前面挂一个「中间件连接失败」之类的告警, 不关掉它,
+        后面所有 pywinauto 调用都可能超时或找错控件。
+        """
+        user = self._user
+        # 锁屏时前台是 LockApp.exe, 谁都抢不到前台 → pywinauto 全线失败并报成
+        # 一堆看不懂的错。这里先判一次, 直接给用户能懂的提示 (实测 2026-11-14)。
+        if session_locked():
+            raise BrokerError(
+                f"{action}失败: 电脑屏幕处于锁定状态, 远程桌面/锁屏时无法操作同花顺窗口。"
+                "请解锁屏幕(输入 Windows 密码回到桌面)后重试"
+            )
+        dismiss_noise_dialogs()
+        try:
+            return fn(*args, **kwargs)
+        except BrokerError:
+            raise
+        except Exception as exc:
+            text = str(exc)
+            if not any(key in text for key in self._RETRYABLE):
+                raise _gui_error(action, exc) from exc
+            logger.warning("live trader: %s 抖动, 复位界面后重试 (%s)", action, text[:120])
+            self._reset_gui_state(user)
+            dismiss_noise_dialogs()
+            time.sleep(0.6)
+            try:
+                return fn(*args, **kwargs)
+            except BrokerError:
+                raise
+            except Exception as exc2:
+                self._last_error = str(exc2)
+                raise _gui_error(action, exc2) from exc2
+
     def _do_balance(self) -> dict:
         user = self._require_user()
-        try:
-            raw = user.balance
-        except Exception as exc:
-            raise _gui_error("读取资金", exc) from exc
+        raw = self._gui_call("读取资金", lambda: user.balance)
         if isinstance(raw, list):
             raw = raw[0] if raw else {}
         raw = raw or {}
@@ -912,10 +1828,7 @@ class LiveBroker:
         self._expect_grid(
             user, ("证券代码", "股票余额", "可用余额"), ["查询[F4]", "资金股票"]
         )
-        try:
-            raw = user.position
-        except Exception as exc:
-            raise _gui_error("读取持仓", exc) from exc
+        raw = self._gui_call("读取持仓", lambda: user.position)
         if isinstance(raw, dict):
             raw = [raw]
         rows: list[dict] = []
@@ -962,10 +1875,7 @@ class LiveBroker:
         self._expect_grid(
             user, ("证券代码", "委托数量", "委托价格"), ["查询[F4]", "当日委托"]
         )
-        try:
-            raw = user.today_entrusts
-        except Exception as exc:
-            raise _gui_error("读取委托", exc) from exc
+        raw = self._gui_call("读取委托", lambda: user.today_entrusts)
         if isinstance(raw, dict):
             raw = [raw]
         # 客户端网格末尾常带一整行空行 (证券代码为空), 过滤掉
@@ -1008,10 +1918,7 @@ class LiveBroker:
         self._expect_grid(
             user, ("证券代码", "成交数量", "成交金额"), ["查询[F4]", "当日成交"]
         )
-        try:
-            raw = user.today_trades
-        except Exception as exc:
-            raise _gui_error("读取成交", exc) from exc
+        raw = self._gui_call("读取成交", lambda: user.today_trades)
         if isinstance(raw, dict):
             raw = [raw]
         rows: list[dict] = []
@@ -1047,17 +1954,153 @@ class LiveBroker:
         return self.call(self._do_trades, timeout=TRADE_TIMEOUT)
 
     def _do_cancel_all(self) -> dict:
+        """全撤当日委托 —— 自己实现, 不用 easytrader 的 cancel_all_entrusts。
+
+        easytrader 的实现有三处对不上这版客户端 (逐项实测):
+
+        1. `top_window()` 在某次提示后会返回 **`TopWndTips`**(一个 0 子控件的
+           提示窗), 而确认框是另一个 `#32770` → 在错的窗口里找按钮必失败,
+           抛 `ElementNotFoundError {'best_match': '是(Y)'}`。
+        2. 按钮文本实际是 **`是(Y)`**(无 `&`), 但代码里写的是 `是(Y)`,
+           且它用的是 `w["是(Y)"]` 这种按标题取控件的写法, 匹配不到隐藏项时
+           直接抛异常。
+        3. 撤单页有 **两个** `cid=30001` 的「全撤」按钮(`全撤(Z /)` 可见、
+           `全撤1(Z /)` 隐藏), `title_re="全撤.*"` 会歧义。
+
+        这里改成: 枚举整棵子树找**可见**的 `cid=30001 Button` → 点它 → 再枚举
+        所有可见 `#32770`/`TopWndTips`, 找到含「您确认要撤销」的那个, 点里面
+        可见的 `cid=1764`(是) 或文本以「是」开头的 Button。
+        """
         user = self._require_user()
+
+        def _run() -> dict:
+            # 1) 切到撤单页
+            if hasattr(user, "_get_left_menus_handle"):
+                try:
+                    user._get_left_menus_handle.cache_clear()
+                except Exception:  # noqa: BLE001
+                    pass
+            user._switch_left_menus(["撤单[F3]"])
+            time.sleep(0.6)
+
+            main_hwnd = _handle_of(user._app.top_window())
+            if not main_hwnd:
+                raise BrokerError("撤单失败: 找不到同花顺主窗口")
+
+            # 2) 点可见的「全撤」
+            btn = _find_visible_child_deep(main_hwnd, _CID_CANCEL_ALL, "Button", 6)
+            if not btn:
+                # 没有挂单时客户端可能不渲染这个按钮 —— 不算错误
+                logger.info("live trader: 撤单页没有可见的「全撤」按钮, 视为无单可撤")
+                return {"ok": True, "cancelled": 0}
+            if _BM_CLICK_ASYNC:
+                # PostMessage: 立刻返回, 模态确认框交给下面 _confirm_cancel 处置
+                _win32().PostMessageW(btn, _BM_CLICK, 0, 0)
+            else:
+                _win32().SendMessageW(btn, _BM_CLICK, 0, 0)
+            time.sleep(1.0)
+
+            # 3) 处置确认框 (点「是」)
+            confirmed = self._confirm_cancel()
+            if not confirmed:
+                logger.info("live trader: 点全撤后没有出现确认框 (可能本来就没有挂单)")
+
+            # 4) 兜掉后续提示框 (如「已全部撤单」)
+            auto_confirm_dialogs(rounds=2, wait=0.6)
+            return {"ok": True, "confirmed": bool(confirmed)}
+
         try:
-            user.cancel_all_entrusts()
-        except Exception as exc:
-            raise _gui_error("撤单", exc) from exc
-        return {"ok": True}
+            return self._gui_call("撤单", _run)
+        finally:
+            auto_confirm_dialogs(rounds=1, wait=0.3)
+
+    def _confirm_cancel(self, tries: int = 8) -> bool:
+        """等撤单确认框出现并点「是」。
+
+        确认框文案实测有两种 (全撤 / 双击单笔), 见 `_CANCEL_CONFIRM_HINTS`。
+        框里还有个「改单」按钮, 所以只点以「是」开头的 Button, 避免误操作。
+        """
+        user32 = _win32()
+        for _ in range(tries):
+            for dlg in _visible_dialogs():
+                texts = " ".join(_win_text(k) for k in _enum_children(dlg))
+                if not any(h in texts for h in _CANCEL_CONFIRM_HINTS):
+                    continue
+                yes = 0
+                # 先按已知 cid 找, 再按文本前缀兜底
+                cand = _child_by_cid_visible(dlg, _CID_BTN_YES, "Button")
+                if cand and _win_text(cand).startswith(_CANCEL_YES_PREFIX):
+                    yes = cand
+                if not yes:
+                    for k in _enum_children(dlg):
+                        if _win_class(k) != "Button":
+                            continue
+                        if not user32.IsWindowVisible(k):
+                            continue
+                        if _win_text(k).startswith(_CANCEL_YES_PREFIX):
+                            yes = k
+                            break
+                if not yes:
+                    continue
+                force_foreground(dlg)
+                time.sleep(0.25)
+                # 同「全撤」: 用 PostMessage, 免得弹窗处理再嵌套模态时卡住线程
+                user32.PostMessageW(yes, _BM_CLICK, 0, 0)
+                time.sleep(1.2)
+                logger.info("live trader: 撤单确认框已点「是」")
+                return True
+            time.sleep(0.5)
+        return False
 
     def cancel_all(self) -> dict:
         return self.call(self._do_cancel_all, timeout=TRADE_TIMEOUT)
 
     # ── 下单 ────────────────────────────────────────────
+    def _prepare_trade_page(self, user, side: str) -> None:
+        """切到买入/卖出页, 并等下单控件真正就绪。
+
+        easytrader 的 `buy()` 内部只做 `_switch_left_menus(["买入[F1]"])` 然后
+        立刻 child_window(1003)，实测这一步偶发找不到控件 —— 从「查询」页切到
+        「买入」页时页面要重建，且 `_get_left_menus_handle` 的 lru_cache 可能还
+        拿着上一轮的野句柄。这里先清缓存、切页、轮询等 1003 出现，再交给
+        easytrader 自己走完整流程。
+        """
+        path = ["买入[F1]"] if side == "buy" else ["卖出[F2]"]
+        if not hasattr(user, "_switch_left_menus"):
+            # 替身 / 非 GUI 客户端: 没有页面可切, 直接交给 easytrader
+            return
+        last: Exception | None = None
+        for attempt in (1, 2):
+            try:
+                user._get_left_menus_handle.cache_clear()
+            except Exception:  # pragma: no cover - 版本差异
+                pass
+            try:
+                user._switch_left_menus(path)
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                logger.warning("live trader: 切到%s页失败 (%s), 复位重试", side, str(exc)[:80])
+                self._reset_gui_state(user)
+                time.sleep(0.5)
+                continue
+            # 等下单页控件就绪: 交易所下拉框 + 代码/价格/数量输入框
+            deadline = time.time() + 6.0
+            while time.time() < deadline:
+                try:
+                    ok = user._main.child_window(
+                        control_id=1003, class_name="ComboBox"
+                    ).exists(timeout=0.2)
+                    if ok:
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.2)
+            last = BrokerError("下单页控件未就绪")
+            self._reset_gui_state(user)
+            time.sleep(0.5)
+        if last is not None:
+            raise _gui_error("打开下单页", last)
+
     def _do_trade(self, side: str, symbol: str, price: float, qty: int) -> dict:
         user = self._require_user()
         ths = to_ths_symbol(symbol)
@@ -1067,24 +2110,95 @@ class LiveBroker:
             raise BrokerError("委托数量必须大于 0")
         if price <= 0:
             raise BrokerError("委托价格必须大于 0")
+        if side not in ("buy", "sell"):
+            raise BrokerError(f"不支持的买卖方向: {side}")
+        # 下单前先清掉挡路的无关提示框: 实测一个「中间件连接失败」告警框
+        # 一直挂在最前面时, 切页能成功、填表能成功, 但点提交会被它挡住,
+        # 报「下单页找不到可用的提交按钮」(2026-11-13 22:52 实测)。
+        dismiss_noise_dialogs()
+        self._prepare_trade_page(user, side)
         try:
-            if side == "buy":
-                result = user.buy(ths, price=price, amount=qty)
-            elif side == "sell":
-                result = user.sell(ths, price=price, amount=qty)
-            else:
-                raise BrokerError(f"不支持的买卖方向: {side}")
+            # 直接调 trade(): buy()/sell() 的第一句会再 _switch_left_menus 一次,
+            # 重复切到同一页会重建界面, 紧接着 child_window(1003) 正好撞上重建窗口
+            # → ElementNotFoundError。页面已由 _prepare_trade_page 切好并等到就绪。
+            result = user.trade(ths, price=price, amount=qty)
         except BrokerError:
             raise
         except Exception as exc:
-            # easytrader 的 TradeError 里就是客户端弹窗原文, 直接给用户看
-            message = str(exc) or exc.__class__.__name__
-            self._last_error = message
-            raise BrokerError(f"客户端拒绝委托: {message}") from exc
+            text = str(exc)
+            # 抖动类 (页面重建中 / 句柄失效 / 控件没画出来): 复位后整笔重试一次
+            if any(key in text for key in self._RETRYABLE):
+                logger.warning(
+                    "live trader: 下单页面抖动, 复位界面后重试 (%s)", text[:120]
+                )
+                self._reset_gui_state(user)
+                dismiss_noise_dialogs()
+                time.sleep(0.6)
+                self._prepare_trade_page(user, side)
+                try:
+                    result = user.trade(ths, price=price, amount=qty)
+                except Exception as exc2:
+                    message = str(exc2) or exc2.__class__.__name__
+                    self._last_error = message
+                    raise BrokerError(f"客户端拒绝委托: {message}") from exc2
+            else:
+                # easytrader 的 TradeError 里就是客户端弹窗原文, 直接给用户看
+                message = text or exc.__class__.__name__
+                self._last_error = message
+                raise BrokerError(f"客户端拒绝委托: {message}") from exc
         entrust_no = None
         if isinstance(result, dict):
             entrust_no = result.get("entrust_no")
+        # easytrader 的 trade() 返回的是「弹窗处理结果」, 正常提交时里面并没有
+        # 合同编号(实测 2026-11-13 一直是 None, 但委托其实已经挂出去了)。
+        # 这里自己回查一次当日委托, 把合同号补上 —— 上层要用它做幂等和展示。
+        if not entrust_no:
+            entrust_no = self._lookup_entrust_no(symbol, side, price, qty)
+        # 兜底: 没有合同号可能是「没提交上去」而不是「提交了但客户端没回号」。
+        # 再确认一次有没有残留的失败框, 有就报错, 绝不返回 ok=True。
+        dlg, text = find_fatal_dialog()
+        if dlg:
+            readable = _decode_garbled(text)
+            dismiss_fatal_dialog(dlg)
+            self._last_error = readable
+            raise BrokerError(f"客户端提交被拒: {readable}")
         return {"ok": True, "entrust_no": entrust_no, "ths_symbol": ths}
+
+    def _lookup_entrust_no(
+        self, symbol: str, side: str, price: float, qty: int, tries: int = 6
+    ) -> str | None:
+        """在下单后回查当日委托, 找出刚提交那一笔的合同编号。
+
+        只匹配「同代码 + 同方向 + 同价格 + 同数量」且未撤/未废的行, 取最后一条。
+        查不到就返回 None(不影响下单本身已经成功这个事实)。
+        """
+        user = self._require_user()
+        for i in range(tries):
+            try:
+                rows = user.today_entrusts
+            except Exception as exc:  # noqa: BLE001 - 回查失败不能影响下单结果
+                logger.info("live trader: 回查委托失败 (%s), 合同号留空", exc)
+                return None
+            for row in reversed(rows or []):
+                try:
+                    if str(row.get("证券代码") or "").strip() != symbol.split(".")[0]:
+                        continue
+                    if _side_label(row.get("操作")) != side:
+                        continue
+                    if abs(_num(row.get("委托价格")) - price) > 1e-6:
+                        continue
+                    if int(_num(row.get("委托数量"))) != int(qty):
+                        continue
+                    status = str(row.get("备注") or "")
+                    if "撤" in status or "废" in status:
+                        continue
+                    no = str(row.get("合同编号") or "").strip()
+                    if no:
+                        return no
+                except (TypeError, ValueError):
+                    continue
+            time.sleep(0.4)
+        return None
 
     def trade(self, side: str, symbol: str, price: float, qty: int) -> dict:
         return self.call(

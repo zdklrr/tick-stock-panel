@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_orders_per_day": 10,
     "max_order_amount": 20000.0,
     "poll_seconds": 5,
+    # 读表缓存秒数 (0 = 每次都读客户端)。
+    # 背景: 同花顺每次「拷贝」表格都会弹一次验证码。资金走 Static 文本不弹,
+    # 但持仓/委托/成交三张表都要靠复制剪贴板, 每读一次就弹一次。
+    # 前端实盘页每 30 秒轮询 /account, 后台镜像循环又每 poll_seconds 读一遍,
+    # 于是验证码密到肉眼可见。加这层缓存后, TTL 内重复请求直接返回上次结果。
+    "cache_seconds": 20,
 }
 
 
@@ -92,6 +99,9 @@ def merge_config(raw: dict | None) -> dict:
     poll = _num(raw.get("poll_seconds"), -1)
     if 2 <= poll <= 300:
         cfg["poll_seconds"] = int(poll)
+    cache = _num(raw.get("cache_seconds"), -1)
+    if 0 <= cache <= 600:
+        cfg["cache_seconds"] = int(cache)
     return cfg
 
 
@@ -108,6 +118,10 @@ class LiveService:
         self._config = self._load_config()
         self.broker.exe_path = self._config["exe_path"]
         self._state = self._load_state()
+        # 读表缓存: {(kind, account): (ts, payload)}。kind ∈ {"balance","positions",
+        # "entrusts","trades"}; account 只有 positions 用 —— 同一客户端下所有账户
+        # 共享一份持仓表, 所以固定用 "" 就行。
+        self._cache: dict[str, tuple[float, Any]] = {}
 
     # ── 落盘 ────────────────────────────────────────────
     def _config_path(self) -> Path:
@@ -176,6 +190,8 @@ class LiveService:
             self._config = merge_config(merged)
             self._save_config()
             self.broker.exe_path = self._config["exe_path"]
+            # 缓存时长可能变了, 旧条目一律作废
+            self._cache.clear()
             return dict(self._config)
 
     # ── 状态汇总 ────────────────────────────────────────
@@ -236,6 +252,7 @@ class LiveService:
     # ── 连接管理 ────────────────────────────────────────
     def connect(self) -> dict:
         info = self.broker.connect()
+        self.invalidate_cache()
         self._append_log(
             {"at": cn_now().isoformat(timespec="seconds"), "event": "connect", **info}
         )
@@ -246,14 +263,46 @@ class LiveService:
             self.broker.disconnect()
         except BrokerError:
             pass
+        self.invalidate_cache()
         self._append_log({"at": cn_now().isoformat(timespec="seconds"), "event": "disconnect"})
         return self.broker.status()
 
     def account_info(self) -> dict:
-        """真实资金 + 持仓 (只读)。"""
-        balance = self.broker.balance()
-        positions = self.broker.positions()
-        return {"balance": balance, "positions": positions}
+        """真实资金 + 持仓 (只读, 带 TTL 缓存)。"""
+        return {
+            "balance": self._cached("balance", lambda: self.broker.balance()),
+            "positions": self._cached("positions", lambda: self.broker.positions()),
+        }
+
+    def _cached(self, kind: str, loader):
+        """TTL 缓存读表结果, 减少同花顺拷贝验证码的弹出次数。
+
+        同花顺的资金/持仓/委托/成交都靠「复制表格到剪贴板」来读, 而每复制一次
+        它就判成「检测到有程序在控制数据」并要求输验证码 —— 实测只要连续读几
+        次, 屏幕上的验证码框就会一直冒。前端实盘页 30 秒轮询 + 后台镜像循环
+        叠加起来更密, 所以这里加一层 TTL 缓存: 窗口内的重复请求直接用上次结果,
+        只有过期后第一次才真去读客户端。
+
+        TTL 由配置 ``cache_seconds`` 控制 (默认 20, 0 表示不缓存)。
+        读失败**不写缓存** —— 异常要原样抛给上层, 不能把错误结果缓存住。
+        """
+        ttl = int(self._config.get("cache_seconds") or 0)
+        if ttl <= 0:
+            return loader()
+        now = time.monotonic()
+        with self._lock:
+            hit = self._cache.get(kind)
+        if hit is not None and now - hit[0] < ttl:
+            return hit[1]
+        value = loader()
+        with self._lock:
+            self._cache[kind] = (now, value)
+        return value
+
+    def invalidate_cache(self) -> None:
+        """手工清缓存 (下单/撤单后要立刻看到真实变化时用)。"""
+        with self._lock:
+            self._cache.clear()
 
     # ── 镜像核心 ────────────────────────────────────────
     def _source_allowed(self, source: str) -> bool:
@@ -378,25 +427,31 @@ class LiveService:
             except Exception as exc:  # pragma: no cover
                 entry["error"] = f"未预期错误: {exc}"
                 logger.exception("live mirror trade unexpected")
-        # 无论成功与否都记入 mirrored (失败不重试, 避免 GUI 反复弹窗)
-        with self._lock:
-            self._state.setdefault("mirrored", []).append(order.get("id"))
-            if decision["action"] == "send":
+            # 发过单之后委托表/资金都变了, 清缓存让前端下一次读拿到真实状态
+            self.invalidate_cache()
+        # 只有**真的发过单**才记入 mirrored (成功或失败都记, 失败不重试以免 GUI
+        # 反复弹窗)。演练模式(dry_run)绝不能记 —— 否则关掉演练后同一笔单会被
+        # 判成「该委托已镜像过」而永远发不出去 (0.3.52 验收时实际踩到)。
+        if decision["action"] == "send":
+            with self._lock:
+                self._state.setdefault("mirrored", []).append(order.get("id"))
                 self._state["day_count"] = int(self._state.get("day_count") or 0) + 1
-            self._save_state()
+                self._save_state()
         self._append_log(entry)
         # 镜像结果只写扩展自己的日志; 模拟盘订单保持原样 (两套账务隔离)
         return entry
 
-    # ── 实时委托/成交 (透传客户端) ──────────────────────
+    # ── 实时委托/成交 (透传客户端, 带 TTL 缓存) ──────────
     def live_entrusts(self) -> list[dict]:
-        return self.broker.entrusts()
+        return self._cached("entrusts", lambda: self.broker.entrusts())
 
     def live_trades(self) -> list[dict]:
-        return self.broker.trades()
+        return self._cached("trades", lambda: self.broker.trades())
 
     def cancel_all(self) -> dict:
         result = self.broker.cancel_all()
+        # 撤单后委托表必然变了, 清缓存让下一次读拿到真实状态
+        self.invalidate_cache()
         self._append_log(
             {"at": cn_now().isoformat(timespec="seconds"), "event": "cancel_all", **result}
         )

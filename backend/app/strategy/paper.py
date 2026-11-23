@@ -18,10 +18,13 @@
   - 即时单: 盘中由行情轮询钩子按最新快照价成交 (evaluate_intraday);
   - next_open / close 单: 盘后管道 settle_day 按当日 raw_open / raw_close 成交;
   - T+1: 当日买入次一交易日方可卖 (lots 按 buy_date 记账, available = date < today);
-  - 涨跌停: 触及涨停的买单 / 跌停的卖单默认转「排队次日重试」(转 next_open, 计顺延,
-    超限过期)。这是默认口径: 涨停板买不进、跌停板卖不掉符合真实交易逻辑, 用户
-    可显式 queue_limit_orders=False 退回「直接拒单」(expired 留痕);
-  - 停牌/缺行情: 顺延, 连续顺延超过 max_postpone 日自动过期;
+  - 涨跌停 (v0.3.66 起「当天有效, 隔日作废」): 触及涨停的买单 / 跌停的卖单不再跨日
+    顺延。若当日开过板 (买单看当日最低价 < 涨停价, 卖单看当日最高价 > 跌停价), 就按
+    涨跌停价成交 (等价于「排涨停板 / 排队跌停出货」); 全天封死没开过板, 当日结算时
+    直接作废, 由下一轮选股重新产生计划 —— 因为隔日再追昨天的板就失去意义了。
+    用户可显式 queue_limit_orders=False 退回「直接拒单」(expired 留痕);
+  - 停牌/缺行情: 顺延, 连续顺延超过 max_postpone 日自动过期 (停牌没法选股换票,
+    与涨跌停的「隔日作废」是两回事, 仍按顺延处理);
   - 除权: 按 ex_factor 调整持仓数量(乘 factor)与成本(除以 factor), 台账记 corp_action;
     现金分红金额不在因子数据中, 不处理。
 """
@@ -527,6 +530,8 @@ def create_order(
     source: str = "manual",
     max_position_symbols: int | None = None,
     name: str | None = None,
+    detail: dict | None = None,
+    cash_extra: float = 0.0,
 ) -> tuple[dict | None, str | None]:
     """创建订单并校验。qty 与 amount 二选一 (amount 按参考价折算百股)。
 
@@ -536,6 +541,16 @@ def create_order(
     调用方显式要求时才生效 (人工单与交易计划都不设限, 仓位交给策略与风险决定)。
     name: 股票名称快照。下单时若已知就随订单落盘, 成交后再进持仓 —— 维表
     残缺 (曾被降级源冲成只剩沪市) 时持仓仍能显示中文名, 不依赖实时维表查询。
+    detail: 这笔单的「决策依据」快照 (v0.3.60), 原样落盘并随成交进台账 ——
+    用户要求「买入的理由、卖出达到什么条件触发」能回看。调用方传结构化 dict,
+    常见键: kind(plan_buy/plan_sell/auto_buy/auto_sell/manual)、plan_id、
+    reason(一句话理由)、trigger(卖出触发条件)、以及 coefficient / zone /
+    stop / target1 / target2 / rule_name / event_type 等口径字段。
+    只做透传与落盘, 本函数不解释内容 (账务层不该懂策略语义)。
+    cash_extra: 与本批买入同源的「卖出回款预估」(v0.3.77)。默认 0 表示不放开,
+    与历史行为完全一致; 只有「先卖后买、同一批调仓」的调用方 (雪球跟单) 才传
+    卖单金额 —— 否则卖单只是 pending、现金还没回笼, 买入预检会把整批买单拒掉。
+    真实撮合时的资金校验 (`_fill_order`) 不受此参数影响, 仍逐张按当日现金严判。
     返回 (order, None) 或 (None, 错误信息)。
     """
     with PAPER_LOCK:
@@ -573,9 +588,12 @@ def create_order(
         acc_cash = float(acc["cash"])
         if side == "buy":
             # 买入资金预检 (按参考价上界估算, 撮合时二次校验)
+            # v0.3.77: cash_extra 是同一批调仓里「先卖后买」的卖出回款预估 ——
+            # 卖单此刻还是 pending, 现金没回笼, 不放开就会把整批买单全拒掉。
+            budget = acc_cash + max(0.0, float(cash_extra or 0.0))
             est_price = float(ref_price) if ref_price else 0.0
-            if est_price > 0 and qty * est_price * (1 + acc["slippage_bps"] / 10000) + buy_fee(qty, est_price, acc["commission_pct"]) > acc_cash:
-                return None, f"可用资金不足 (需约 {qty * est_price:.0f}, 可用 {acc_cash:.0f})"
+            if est_price > 0 and qty * est_price * (1 + acc["slippage_bps"] / 10000) + buy_fee(qty, est_price, acc["commission_pct"]) > budget:
+                return None, f"可用资金不足 (需约 {qty * est_price:.0f}, 可用 {budget:.0f})"
         else:
             held = sell_capacity(data_dir, symbol, account_id)
             if held is None:
@@ -614,13 +632,17 @@ def create_order(
             "order_type": order_type,
             "status": "pending",   # pending / filled / cancelled / expired
             "ref_price": float(ref_price) if ref_price else None,
-            "postponed": 0,        # 顺延交易日计数 (停牌顺延 / 涨跌停排队共用)
+            # 顺延交易日计数 (仅停牌/缺行情顺延; v0.3.66 起涨跌停不再跨日顺延)
+            "postponed": 0,
             "source": source,      # manual / auto:{rule_id}
             "created_at": _now_iso(),
             "filled_at": None,
             "fill_price": None,
             "fees": None,
             "reason": None,
+            # v0.3.60: 决策依据快照 (为什么买 / 什么条件触发卖), 随订单与成交留痕。
+            # 老订单没有这个键, 读取方一律用 .get("detail") 判空。
+            "detail": dict(detail) if isinstance(detail, dict) else None,
         }
         save_order(data_dir, order, account_id)
         return order, None
@@ -807,11 +829,21 @@ def rebuild_positions(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> d
 
 
 # ── 撮合 ────────────────────────────────────────────────
-def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict | None:
+def _fill_order(
+    data_dir: Path,
+    order: dict,
+    raw_price: float,
+    day: str,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+    *,
+    settle: bool = False,
+    bar: dict | None = None,
+) -> dict | None:
     """按指定 raw 价成交一笔订单 (费用/滑点/资金与持仓校验), 返回 fill 或 None。
 
-    调用方持锁。涨跌停按账户 queue_limit_orders 开关: 关 → expired 留痕;
-    开 → 转 next_open 排队次日重试 (计顺延, 超限过期)。资金/可卖不足直接过期。
+    调用方持锁。涨跌停按账户 queue_limit_orders 开关 (v0.3.66 起「当天有效, 隔日作废」):
+    关 → expired 留痕; 开 → 当日开过板则按板价成交, 全天封死则盘中先挂、收盘结算
+    (``settle=True``) 当日作废。资金/可卖不足直接过期。
     """
     acc = get_account(data_dir, account_id)
     symbol, side, qty = order["symbol"], order["side"], int(order["qty"])
@@ -823,11 +855,21 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
     if prev is not None:
         up, down = limit_prices(prev, symbol, asset_type)
         if side == "buy" and price >= up:
-            _queue_or_expire(data_dir, order, acc, f"触及涨停 {up} 买不进 (模拟)", account_id)
-            return None
-        if side == "sell" and price <= down:
-            _queue_or_expire(data_dir, order, acc, f"触及跌停 {down} 卖不出 (模拟)", account_id)
-            return None
+            board_price = _queue_or_expire(
+                data_dir, order, acc, f"触及涨停 {up} 买不进 (模拟)", account_id,
+                day=day, limit_price=up, side=side, bar=bar, settle=settle,
+            )
+            if board_price is None:
+                return None
+            price = float(board_price)  # 当日开过板: 按涨停价成交
+        elif side == "sell" and price <= down:
+            board_price = _queue_or_expire(
+                data_dir, order, acc, f"触及跌停 {down} 卖不出 (模拟)", account_id,
+                day=day, limit_price=down, side=side, bar=bar, settle=settle,
+            )
+            if board_price is None:
+                return None
+            price = float(board_price)  # 当日开过板: 按跌停价成交
 
     fee = buy_fee(qty, price, acc["commission_pct"]) if side == "buy" else sell_fee(qty, price, acc["commission_pct"], acc["stamp_tax_pct"])
     gross = qty * price
@@ -879,6 +921,10 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
         "price": price,
         "fee": fee,
         "kind": "fill",
+        # v0.3.60: 把下单时的决策依据带进成交台账 —— 用户要求「成交后也能回看
+        # 当时为什么买 / 什么条件触发卖」, 否则只能翻订单文件再对照 source id。
+        # 老台账没有这个键, 读取方一律 .get("detail") 判空。
+        "detail": dict(order["detail"]) if isinstance(order.get("detail"), dict) else None,
     }
     _append_fill(data_dir, fill, account_id)
 
@@ -940,20 +986,87 @@ def _expire(data_dir: Path, order: dict, reason: str, account_id: str = DEFAULT_
     save_order(data_dir, order, account_id)
 
 
-def _queue_or_expire(data_dir: Path, order: dict, acc: dict, reason: str, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
-    """涨跌停拒单处理: 排队开启 → 转 next_open 次日重试 (计顺延, 超限过期); 关 → 过期。"""
-    postponed = int(order.get("postponed", 0))
-    if acc.get("queue_limit_orders"):
-        if postponed < MAX_POSTPONE_DAYS:
-            order["order_type"] = "next_open"
-            order["postponed"] = postponed + 1
-            order["reason"] = f"{reason}; 排队次日重试 ({postponed + 1}/{MAX_POSTPONE_DAYS})"
-            # 排队时刻: 盘中排队的单不能按当日 (排队之前已打印的) 开盘价成交
-            order["queued_at"] = _now_iso()
-            save_order(data_dir, order, account_id)
-            return
-        reason = f"{reason}; 排队 {MAX_POSTPONE_DAYS} 日未成交, 过期"
-    _expire(data_dir, order, reason, account_id)
+def _board_opened(bar: dict | None, side: str, limit_price: float) -> bool:
+    """当日有没有开过板 (决定「挂在板上能不能成交」)。
+
+    买单被涨停挡住时, 只有盘中有人以低于涨停价成交过 (当日最低价 < 涨停价) 才可能
+    轮到我们; 一字板全天封死则买不进, 反之跌停一字板卖不出。high/low 缺失时退回用
+    收盘价比较 (老数据/精简分区)。
+    """
+    if not bar or limit_price is None:
+        return False
+    if side == "buy":
+        ref = bar.get("low")
+        if ref is None:
+            ref = bar.get("close")
+        return ref is not None and float(ref) < float(limit_price) - 1e-6
+    ref = bar.get("high")
+    if ref is None:
+        ref = bar.get("close")
+    return ref is not None and float(ref) > float(limit_price) + 1e-6
+
+
+# 涨跌停「当日作废」写进 reason 的固定片段 —— paper_auto 的冷却判断靠它识别
+# 「这只票当天根本没买到, 明天重新选到应该还能买」。
+LIMIT_EXPIRE_NOTE = "当日作废"
+
+
+def _queue_or_expire(
+    data_dir: Path,
+    order: dict,
+    acc: dict,
+    reason: str,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+    *,
+    day: str | None = None,
+    limit_price: float | None = None,
+    side: str | None = None,
+    bar: dict | None = None,
+    settle: bool = False,
+) -> float | None:
+    """涨跌停拒单处理 (v0.3.66「当天有效, 隔日作废」)。
+
+    返回非空价格 = 当日开过板, 可以按涨跌停价成交, 调用方用这个价继续走成交流程;
+    返回 None = 本单已过期或继续挂着, 调用方直接 return。
+
+    规则:
+      - ``queue_limit_orders`` 关 → 直接过期 (原 V1 口径, 留痕不排队);
+      - 开 → 只有「当天开过板」才排板成交 (买单看当日最低价 < 涨停价, 卖单看当日最高价
+        > 跌停价)。全天封死时: 盘中 (``settle=False``) 先挂着等今天后面的行情, 收盘结算
+        (``settle=True``) 时**当日作废** —— 隔日再追昨天选出来的板已经失去意义, 由下一轮
+        选股重新判断。停牌无行情不走这里 (见 settle_day 的 postponed 顺延分支)。
+    """
+    if not acc.get("queue_limit_orders"):
+        _expire(data_dir, order, reason, account_id)
+        return None
+    if limit_price is None or side not in ("buy", "sell"):
+        _expire(data_dir, order, reason, account_id)
+        return None
+
+    # 注意: 盘中 (settle=False) 绝不能去读当日日K 判断开没开板 —— 那个时候当日
+    # 的 low/high 还没定型, 读了就是用「未来的最低价」回填当下, 属于前视偏差。
+    # 盘中一律先挂着, 收盘结算 (settle=True) 时调用方把当日 bar 传进来再判。
+    if _board_opened(bar, side, limit_price):
+        # 开过板 → 等价于「排涨停板 / 排队跌停出货」, 按板价成交 (不再叠加滑点)
+        order["reason"] = f"{reason}; 当日开过板, 按 {limit_price:.2f} 成交 (模拟排板)"
+        order["board_filled"] = True
+        return float(limit_price)
+
+    if not settle:
+        # 盘中还不知道今天会不会开板, 先挂着 (不改 order_type, 收盘结算时再判)
+        order["reason"] = (
+            f"{reason}; 当前全天封死, 收盘仍未开板则当日作废 (隔日不再顺延)"
+        )
+        save_order(data_dir, order, account_id)
+        return None
+
+    _expire(
+        data_dir,
+        order,
+        f"{reason}; 全天封死未开板, {LIMIT_EXPIRE_NOTE} (隔日不再顺延, 由下一轮选股重新判断)",
+        account_id,
+    )
+    return None
 
 
 def day_fill_events(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
@@ -1038,7 +1151,11 @@ def _daily_path(data_dir: Path, asset_type: str) -> Path:
 
 
 def read_daily_bar(data_dir: Path, symbol: str, asset_type: str, day: str) -> dict | None:
-    """读某标的某日 raw OHLC (不复权); 无数据返回 None。"""
+    """读某标的某日 raw OHLC (不复权); 无数据返回 None。
+
+    v0.3.66 起额外返回 high / low —— 「涨停价挂单当天能不能成交」只能靠当日最低价
+    判断有没有开过板 (low < 涨停价), 只拿 open/close 是不够的。
+    """
     base = _daily_path(data_dir, asset_type)
     if not base.exists():
         return None
@@ -1046,7 +1163,6 @@ def read_daily_bar(data_dir: Path, symbol: str, asset_type: str, day: str) -> di
         df = (
             scan_daily_parquet((base / "**" / "*.parquet").as_posix())
             .filter((pl.col("symbol") == symbol) & (pl.col("date") == _date.fromisoformat(day)))
-            .select(["open", "close"])
             .collect()
         )
     except Exception as e:
@@ -1054,7 +1170,14 @@ def read_daily_bar(data_dir: Path, symbol: str, asset_type: str, day: str) -> di
         return None
     if df.is_empty():
         return None
-    return {"open": float(df["open"][0]), "close": float(df["close"][0])}
+    row = df.to_dicts()[0]
+    return {
+        "open": float(row["open"]),
+        "close": float(row["close"]),
+        # 老数据/精简分区可能没有 high/low, 缺了按 None 处理 (调用方自行降级)
+        "high": float(row["high"]) if row.get("high") is not None else None,
+        "low": float(row["low"]) if row.get("low") is not None else None,
+    }
 
 
 def _prev_close(data_dir: Path, symbol: str, asset_type: str, day: str) -> float | None:
@@ -1080,7 +1203,7 @@ def _prev_close(data_dir: Path, symbol: str, asset_type: str, day: str) -> float
 
 # ── 展示估值价 (最近日线收盘 + 昨收) ─────────────────────
 #: 最近收盘价缓存: (表名, 最近分区名元组) → (写入时刻, {symbol: {date,last,prev}})
-_HIST_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, dict]]] = {}
+_HIST_CACHE: dict[tuple[str, str, tuple[str, ...]], tuple[float, dict[str, dict]]] = {}
 _HIST_CACHE_TTL = 30.0
 _HIST_CACHE_LOCK = threading.Lock()
 
@@ -1102,14 +1225,18 @@ def _recent_daily_files(base: Path, lookback: int) -> tuple[list[str], tuple[str
 def _table_close_history(data_dir: Path, table: str, lookback: int) -> dict[str, dict]:
     """单表最近若干交易日的 raw close: {symbol: {date, last, prev}}。
 
-    只扫尾部 lookback 个日期分区 (不扫全表), 结果按 (表, 分区名) 缓存 —— 21 个
-    模拟账户 /compare 共用一份, 不会把全表扫描放大 21 次。
+    只扫尾部 lookback 个日期分区 (不扫全表), 结果按 (表, 数据目录, 分区名) 缓存 ——
+    21 个模拟账户 /compare 共用一份, 不会把全表扫描放大 21 次。
+
+    缓存键必须带 data_dir: 生产只有一个库, 但测试/多库场景下两个不同目录的分区名
+    完全相同 (都叫 `date=2026-09-24`), 只用 (表, 分区名) 会互相串数据 ——
+    实测表现为「另一个测试的收盘价泄漏进来」, 排查成本极高。
     """
     base = data_dir / table
     files, sig = _recent_daily_files(base, lookback)
     if not files:
         return {}
-    key = (table, sig)
+    key = (table, str(base), sig)
     now = time.monotonic()
     with _HIST_CACHE_LOCK:
         hit = _HIST_CACHE.get(key)
@@ -1241,6 +1368,88 @@ def _placed_after_price_time(order: dict, day: str) -> bool:
     return ts.time() >= price_time
 
 
+def pending_today_hint(
+    data_dir: Path, order: dict, day: str | None = None, account_id: str = DEFAULT_ACCOUNT_ID
+) -> dict | None:
+    """pending 单「今天到底能不能成交」的实时判定 (只读, 不撮合, 不改任何状态)。
+
+    为什么需要 (v0.3.63): 涨跌停排队的单子在 ``reason`` 里留的是**被拒那天**的
+    文案 (「触及跌停 16.45 卖不出」), 之后每天重试都在 `_fill_order` 内部重算,
+    但除非又失败否则不会再写 reason。于是界面上一张昨天排队的单, 到今天仍显示
+    昨天的跌停价, 看着像「一直挂昨天的价格」, 用户无法判断今天到底能不能卖出。
+
+    这里按今天的日线重新算一遍: 今日开盘/收盘、今日涨跌停价、是否仍被封住、
+    以及「今天下的单已过开盘价打印时刻, 要顺延」的情况。仅供展示。
+    """
+    if order.get("status") != "pending":
+        return None
+    day = day or cn_today().isoformat()
+    symbol = str(order.get("symbol") or "")
+    asset_type = str(order.get("asset_type") or "stock")
+    side = str(order.get("side") or "")
+    if not symbol or side not in ("buy", "sell"):
+        return None
+
+    bar = read_daily_bar(data_dir, symbol, asset_type, day)
+    prev = _prev_close(data_dir, symbol, asset_type, day)
+    out: dict = {
+        "day": day,
+        "open": bar["open"] if bar else None,
+        "close": bar["close"] if bar else None,
+        "prev_close": prev,
+        "up": None,
+        "down": None,
+        "fillable": None,
+        "blocked": "",
+        "note": "",
+    }
+    if prev is not None and prev > 0:
+        up, down = limit_prices(prev, symbol, asset_type)
+        out["up"], out["down"] = up, down
+    if bar is None:
+        out["note"] = "今日暂无日K (未开盘或停牌), 收盘结算后再判"
+        return out
+
+    raw = bar["open"] if order.get("order_type") == "next_open" else bar["close"]
+    # 成交价还带滑点 (与 _fill_order 一致), 所以「能不能成交」要按含滑点的价判。
+    slippage = 0.0
+    acc = get_account(data_dir, account_id)
+    if acc is not None:
+        try:
+            slippage = float(acc.get("slippage_bps") or 0.0)
+        except (TypeError, ValueError):
+            slippage = 0.0
+    price = apply_slippage(raw, side, slippage)
+
+    if out["up"] is not None:
+        if side == "buy" and price >= out["up"]:
+            out["fillable"] = False
+            out["blocked"] = f"今日涨停 {out['up']}"
+        elif side == "sell" and price <= out["down"]:
+            out["fillable"] = False
+            out["blocked"] = f"今日跌停 {out['down']}"
+        else:
+            out["fillable"] = True
+    else:
+        out["fillable"] = True  # 无昨收 (新股/缺数据) 时不拦, 与 _fill_order 一致
+
+    if _placed_after_price_time(order, day):
+        out["fillable"] = False
+        out["note"] = "今天下的单已过开盘价打印时刻, 本日不成交, 顺延到下一交易日"
+    elif not out["fillable"]:
+        # v0.3.66: 不再是「继续排队」—— 当天没开板就作废
+        opened = _board_opened(bar, side, out["up"] if side == "buy" else out["down"])
+        if opened:
+            out["fillable"] = True
+            board = out["up"] if side == "buy" else out["down"]
+            out["note"] = f"今日开过板, 盘后按 {'涨停' if side == 'buy' else '跌停'}价 {board} 成交"
+        else:
+            out["note"] = "今日全天封死, 收盘结算时当日作废 (隔日不再顺延, 明天重新选股)"
+    elif out["fillable"]:
+        out["note"] = f"今日按 {raw:.2f} 可成交, 盘后结算时入账"
+    return out
+
+
 def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
     """盘后管道阶段: 撮合顺延单 → 除权调整 → 定版净值。幂等 (重跑同日安全)。
 
@@ -1278,7 +1487,7 @@ def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -
             # next_open 用开盘价; close 与 market 兜底用收盘价
             raw = bar["open"] if order["order_type"] == "next_open" else bar["close"]
             before = order["status"]
-            if _fill_order(data_dir, order, raw, day, account_id) is not None:
+            if _fill_order(data_dir, order, raw, day, account_id, settle=True, bar=bar) is not None:
                 summary["filled"] += 1
             elif before == "pending" and order["status"] == "expired":
                 summary["expired"] += 1
@@ -1315,7 +1524,26 @@ def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -
             _materialize(data_dir, account_id)
 
         # 定版净值 (幂等: 重写当日行); 顺带记录沪深300 收盘作基准对比
-        nav = daily_nav(data_dir, day, account_id=account_id)
+        # v0.3.61: 必须用该日的 as-of 持仓与现金, 不能用当前物化状态 —— 补历史
+        # 日期时以当前状态算出的净值是错的 (2026-11-17 实测 923 上 21 个账户
+        # 有 13 个的 11-16 行偏差 120~9648 元, 连带「今日盈亏」也错)。
+        nav = None
+        try:
+            positions_asof, cash_asof = as_of_state(data_dir, day, account_id)
+            prices_asof: dict[str, float] = {}
+            for symbol, pos in positions_asof.items():
+                if pos["qty"] <= 0:
+                    continue
+                bar = read_daily_bar(data_dir, symbol, pos.get("asset_type", "stock"), day)
+                if bar is not None:
+                    prices_asof[symbol] = bar["close"]
+            nav = daily_nav(
+                data_dir, day, price_map=prices_asof, account_id=account_id,
+                positions=positions_asof, cash=cash_asof,
+            )
+        except Exception as e:  # noqa: BLE001 — as-of 重放失败退回旧口径, 至少不中断结算
+            logger.warning("paper settle %s as-of 定版失败, 退回当前状态: %s", day, e)
+            nav = daily_nav(data_dir, day, account_id=account_id)
         if nav is not None:
             benchmark = _index_close(data_dir, day)
             if benchmark is not None:
@@ -1338,17 +1566,48 @@ def latest_prices_from_daily(data_dir: Path, day: str, account_id: str = DEFAULT
     return out
 
 
+def as_of_state(
+    data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID,
+) -> tuple[dict[str, dict], float]:
+    """day 收盘时点的 (持仓, 现金) —— 由台账 as-of 重放得到 (v0.3.61)。
+
+    为什么需要它: 补历史日期时不能用「当前」持仓与现金。物化持仓文件
+    (positions.json) 和 account.cash 永远是最新值, 拿它们算过去的某一天,
+    只要那天之后账户又发生过买卖, 写出来的净值就是错的 (2026-11-17 实测:
+    923 上 21 个账户有 13 个的 11-16 行偏差 120~9648 元, 导致「今日盈亏」
+    连带算错)。
+    """
+    try:
+        all_fills = load_fills(data_dir, account_id)
+    except Exception:  # noqa: BLE001 — 台账读不到就退回当前状态, 至少不炸
+        return load_positions(data_dir, account_id), float(
+            (get_account(data_dir, account_id) or {}).get("cash") or 0.0)
+    sub = [f for f in all_fills if str(f.get("date") or "") <= day]
+    return replay_positions(data_dir, fills=sub, account_id=account_id)
+
+
 def daily_nav(
     data_dir: Path,
     day: str,
     price_map: dict[str, float] | None = None,
     account_id: str = DEFAULT_ACCOUNT_ID,
+    *,
+    positions: dict[str, dict] | None = None,
+    cash: float | None = None,
 ) -> dict | None:
-    """某日定版净值 {date, cash, mv, nav}; 缺行情的持仓按成本计 (保守, 留痕调用方)。"""
+    """某日定版净值 {date, cash, mv, nav}; 缺行情的持仓按成本计 (保守, 留痕调用方)。
+
+    v0.3.61: 新增 positions / cash 两个可选入参, 用于按「该日 as-of 状态」定版
+    (见 as_of_state)。不传则仍读当前物化持仓与账户现金 —— 那只对「结算当天」
+    正确, 补历史日期必须传入 as-of 值。
+    """
     acc = get_account(data_dir, account_id)
     if acc is None:
         return None
-    positions = load_positions(data_dir, account_id)
+    if positions is None:
+        positions = load_positions(data_dir, account_id)
+    if cash is None:
+        cash = float(acc["cash"])
     prices = price_map if price_map is not None else latest_prices_from_daily(data_dir, day, account_id)
     missing = [s for s, p in positions.items() if p["qty"] > 0 and s not in prices]
     if missing:
@@ -1359,7 +1618,62 @@ def daily_nav(
             continue
         price = prices.get(symbol, pos["avg_cost"])
         mv += pos["qty"] * price
-    return {"date": day, "cash": round(float(acc["cash"]), 2), "mv": round(mv, 2), "nav": round(float(acc["cash"]) + mv, 2)}
+    return {"date": day, "cash": round(float(cash), 2), "mv": round(mv, 2), "nav": round(float(cash) + mv, 2)}
+
+
+def recompute_nav_days(
+    data_dir: Path,
+    days: list[str],
+    account_id: str = DEFAULT_ACCOUNT_ID,
+) -> dict:
+    """按 as-of 台账重算指定日期的净值行并覆盖写回 (v0.3.61, 幂等)。
+
+    用于纠正历史上用「当前持仓/现金」写错的净值行 —— 只重写 nav/daily.jsonl
+    里已有的日期, 不撮合订单、不改持仓、不动现金, 因此不会引入任何副作用。
+    返回 {"days": [...], "changed": n, "before": {...}, "after": {...}}。
+    """
+    out: dict = {"days": [], "changed": 0, "before": {}, "after": {}, "account": account_id}
+    if not days:
+        return out
+    existing = {str(r.get("date") or ""): r for r in load_nav(data_dir, account_id)}
+    with PAPER_LOCK:
+        for day in days:
+            old = existing.get(day)
+            if old is None:
+                continue  # 只纠正已有行, 不凭空造历史
+            try:
+                positions_asof, cash_asof = as_of_state(data_dir, day, account_id)
+                prices: dict[str, float] = {}
+                for symbol, pos in positions_asof.items():
+                    if pos["qty"] <= 0:
+                        continue
+                    bar = read_daily_bar(data_dir, symbol, pos.get("asset_type", "stock"), day)
+                    if bar is not None:
+                        prices[symbol] = bar["close"]
+                nav = daily_nav(
+                    data_dir, day, price_map=prices, account_id=account_id,
+                    positions=positions_asof, cash=cash_asof,
+                )
+            except Exception as e:  # noqa: BLE001 — 单日失败不影响其它日
+                logger.warning("recompute_nav %s %s 失败: %s", account_id, day, e)
+                continue
+            if nav is None:
+                continue
+            benchmark = old.get("benchmark_close")
+            if benchmark is not None:
+                nav["benchmark_close"] = benchmark
+            old_nav = old.get("nav")
+            if old_nav is not None and abs(float(old_nav) - float(nav["nav"])) < 0.005:
+                continue  # 已正确, 不重写
+            _write_nav_line(data_dir, day, nav, account_id)
+            out["days"].append(day)
+            out["changed"] += 1
+            out["before"][day] = old_nav
+            out["after"][day] = nav["nav"]
+    if out["changed"]:
+        logger.info("recompute_nav %s: %s", account_id, {
+            k: out[k] for k in ("days", "changed")})
+    return out
 
 
 def _write_nav_line(data_dir: Path, day: str, nav: dict, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
@@ -1423,6 +1737,33 @@ def overview(
             hist = {}
 
     today = cn_today().isoformat()
+    # 今日买入的含费成本 (每标的): 今天才建的仓, 今日盈亏的基准是**买入价**而不是
+    # 昨收 —— 昨收到买入价这一段发生在建仓之前, 算进今天会凭空造出几万块的假亏损。
+    # 2026-11-17 实测 (用户 m37565): 923「游资·龙头首阴低吸」当天 5.6728 买入
+    # 600892.SH 10500 股, 现价 5.49, 真实 -1,925.36 (-3.23%), 旧逻辑拿昨收 6.10
+    # 当基准报出 -6,405.00 (-10.00%), 用户当场发现「今天买的怎么可能亏十个点」。
+    today_buy_unit: dict[str, float] = {}
+    today_buy_qty: dict[str, int] = {}
+    if positions:
+        try:
+            for f in load_fills(data_dir, account_id):
+                if f.get("kind", "fill") != "fill" or f.get("side") != "buy":
+                    continue
+                if str(f.get("date") or "") != today:
+                    continue
+                sym = f["symbol"]
+                q = int(f["qty"])
+                if q <= 0:
+                    continue
+                px = float(f["price"])
+                fee = float(f.get("fee", 0) or 0)
+                done = today_buy_qty.get(sym, 0)
+                cost_before = today_buy_unit.get(sym, 0.0) * done
+                today_buy_qty[sym] = done + q
+                today_buy_unit[sym] = (cost_before + px * q + fee) / today_buy_qty[sym]
+        except Exception as e:  # noqa: BLE001 — 读不到台账时退回纯昨收口径
+            logger.warning("paper overview 今日买入成本不可用, 按昨收计: %s", e)
+
     holdings = []
     mv = 0.0
     day_pnl = 0.0
@@ -1442,12 +1783,35 @@ def overview(
             prev = info.get("prev") if str(info.get("date")) >= today else info.get("last")
         else:
             prev = info.get("prev")
+        # 按批次日期把持仓切成「今天买的」和「之前就有的」两部分, 分别用不同基准:
+        # 今天买的 → 买入含费均价 (建仓前的涨跌不算今天的); 老仓 → 昨收。
+        cost_unit = today_buy_unit.get(symbol) or float(pos["avg_cost"])
+        lots = pos.get("lots") or []
+        if lots:
+            old_qty = sum(int(float(l.get("qty") or 0)) for l in lots
+                          if str(l.get("date") or "") < today)
+            new_qty = sum(int(float(l.get("qty") or 0)) for l in lots
+                          if str(l.get("date") or "") == today)
+            # 批次信息与实际加仓记录对不齐时以台账为准, 剩下的一律当老仓
+            new_qty = min(new_qty, int(today_buy_qty.get(symbol, new_qty)))
+            rest = int(pos["qty"]) - old_qty - new_qty
+            if rest > 0:
+                old_qty += rest
+        else:  # 老物化文件没有 lots: 全部按老仓处理, 保持旧行为
+            old_qty, new_qty = int(pos["qty"]), 0
         mv += pos["qty"] * last
         row_day_pnl = None
-        if prev and prev > 0:
-            row_day_pnl = round(pos["qty"] * (last - prev), 2)
-            day_pnl += pos["qty"] * (last - prev)
+        basis_value = 0.0
+        if old_qty > 0 and prev and prev > 0:
+            row_day_pnl = (row_day_pnl or 0.0) + old_qty * (last - prev)
+            basis_value += old_qty * float(prev)
+        if new_qty > 0:
+            row_day_pnl = (row_day_pnl or 0.0) + new_qty * (last - cost_unit)
+            basis_value += new_qty * cost_unit
+        if row_day_pnl is not None:
+            day_pnl += row_day_pnl
             day_pnl_known = True
+            row_day_pnl = round(row_day_pnl, 2)
         holdings.append({
             "symbol": symbol,
             "name": pos.get("name") or None,
@@ -1462,7 +1826,11 @@ def overview(
             "pnl_pct": round((last / pos["avg_cost"] - 1) * 100, 2) if pos["avg_cost"] else 0.0,
             "prev_close": round(prev, 4) if prev else None,
             "day_pnl": row_day_pnl,
-            "day_pnl_pct": round((last / prev - 1) * 100, 2) if prev and prev > 0 else None,
+            # 百分比基准跟着上面混合基准走: 全是今天买的 → 对买入价;
+            # 全是老仓 → 对昨收; 混合时 → 对加权基准。用 last/prev 会把
+            # 今天才建仓的票算成「昨收到现在的涨跌幅」。
+            "day_pnl_pct": (round(row_day_pnl / basis_value * 100, 2)
+                            if row_day_pnl is not None and basis_value > 0 else None),
             "available_qty": _available_of(pos, today),
         })
     # 仓位占比: 分母 = 现金 + 持仓市值 (循环结束后 mv 已是终值, 这里统一补)
@@ -1514,7 +1882,13 @@ def overview(
 
 # ── 回合统计 (FIFO) ─────────────────────────────────────
 def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
-    """FIFO 配对的开→平回合: 入场价含买入费, 出场净额扣卖出费。"""
+    """FIFO 配对的开→平回合: 入场价含买入费, 出场净额扣卖出费。
+
+    v0.3.60 (用户 m36301): 回合同时带上开仓/平仓两端的「决策依据」快照,
+    这样「汇合明细」里也能看到当时为什么买、什么条件触发卖。
+    依据来自 `fill["detail"]` (由 `create_order(detail=...)` 透传),
+    老台账没有该键时为 None, 不影响其余字段。
+    """
     fills = [f for f in load_fills(data_dir, account_id) if f.get("kind", "fill") == "fill"]
     lots: dict[str, list[dict]] = {}
     rounds: list[dict] = []
@@ -1524,16 +1898,19 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
             lots.setdefault(symbol, []).append({
                 "date": f["date"], "qty": int(f["qty"]),
                 "cost": float(f["price"]) * int(f["qty"]) + float(f.get("fee", 0)),
+                "detail": f.get("detail"),
             })
             continue
         remain = int(f["qty"])
         proceeds_unit = float(f["price"]) - float(f.get("fee", 0)) / max(int(f["qty"]), 1)
         pool = lots.get(symbol, [])
+        close_detail = f.get("detail")
         while remain > 0 and pool:
             lot = pool[0]
             take = min(lot["qty"], remain)
             cost_part = lot["cost"] * take / lot["qty"]
             pnl = proceeds_unit * take - cost_part
+            open_detail = lot.get("detail")
             rounds.append({
                 "symbol": symbol,
                 "open_date": lot["date"],
@@ -1542,6 +1919,8 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
                 "pnl": round(pnl, 2),
                 "pnl_pct": round(pnl / cost_part * 100, 2) if cost_part else 0.0,
                 "holding_days": _days_between(lot["date"], f["date"]),
+                "open_detail": dict(open_detail) if isinstance(open_detail, dict) else None,
+                "close_detail": dict(close_detail) if isinstance(close_detail, dict) else None,
             })
             lot["qty"] -= take
             lot["cost"] -= cost_part
@@ -1549,6 +1928,151 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
                 pool.pop(0)
             remain -= take
     return rounds
+
+
+def closed_today(
+    data_dir: Path,
+    price_map: dict[str, float] | None = None,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+) -> list[dict]:
+    """今日全部卖光的标的 (v0.3.61, 用户 m37052: 仿同花顺手机版「今日已清仓」)。
+
+    为什么需要: 持仓表只显示「当前还有」的票, 当天刚卖完的票一卖掉就从界面上
+    消失, 用户看不到它**今天赚了多少、这趟总共赚了多少**。
+
+    每个元素返回:
+      symbol/name/asset_type、qty(今日卖出股数)、open_date(本轮建仓日)、
+      close_date(清仓日=今天)、avg_cost(卖出部分的买入成本均价)、
+      sell_price(今日卖出均价)、pnl(这趟总盈亏, 含费用)、pnl_pct、
+      day_pnl(今日盈亏: 卖出净额 − 昨收×股数, 当日买入再卖出的部分用买入价)、
+      day_pnl_pct、reasons(触发卖出的原因列表, 来自 fill.detail.trigger/reason)
+
+    口径说明: 「今日盈亏」的基准是**昨收**, 不是成本价 —— 因为昨收之前的涨跌
+    不属于今天的盈亏; 当天买入当天卖出的部分没有昨收, 基准用买入价。
+    """
+    acc = get_account(data_dir, account_id)
+    if acc is None:
+        return []
+    today = cn_today().isoformat()
+    try:
+        all_fills = [f for f in load_fills(data_dir, account_id)
+                     if f.get("kind", "fill") == "fill"]
+    except Exception:  # noqa: BLE001
+        return []
+    today_fills = [f for f in all_fills if str(f.get("date") or "") == today]
+    if not today_fills:
+        return []
+
+    # 逐标的 FIFO 复算: lots 记 (date, qty, unit_cost 含买入费); 卖出按 FIFO 消耗
+    lots: dict[str, list[dict]] = {}
+    meta: dict[str, dict] = {}
+    closed: dict[str, list[dict]] = {}
+    for f in all_fills:
+        symbol = f["symbol"]
+        qty = int(f["qty"])
+        price = float(f["price"])
+        fee = float(f.get("fee", 0) or 0)
+        m = meta.setdefault(symbol, {
+            "name": (f.get("name") or "").strip() or None,
+            "asset_type": f.get("asset_type", "stock"),
+        })
+        if not m["name"] and (f.get("name") or "").strip():
+            m["name"] = f["name"].strip()
+        if f["side"] == "buy":
+            lots.setdefault(symbol, []).append({
+                "date": str(f.get("date") or ""),
+                "qty": qty,
+                "unit_cost": (price * qty + fee) / qty if qty else price,
+                "detail": f.get("detail"),
+            })
+            continue
+        remain = qty
+        proceeds_unit = price - (fee / qty if qty else 0.0)
+        pool = lots.get(symbol, [])
+        while remain > 0 and pool:
+            lot = pool[0]
+            take = min(lot["qty"], remain)
+            cost_part = lot["unit_cost"] * take
+            proceeds_part = proceeds_unit * take
+            if str(f.get("date") or "") == today:
+                detail = f.get("detail") if isinstance(f.get("detail"), dict) else None
+                reason = ""
+                if detail:
+                    reason = str(detail.get("trigger") or detail.get("reason") or "").strip()
+                closed.setdefault(symbol, []).append({
+                    "date": today,
+                    "open_date": lot["date"],
+                    "qty": take,
+                    "cost_part": cost_part,
+                    "proceeds_part": proceeds_part,
+                    "pnl": proceeds_part - cost_part,
+                    "from_today_buy": lot["date"] == today,
+                    "reason": reason,
+                })
+            lot["qty"] -= take
+            remain -= take
+            if lot["qty"] <= 0:
+                pool.pop(0)
+
+    # 当前还有持仓的票不算「已清仓」(部分卖出留在持仓表里)
+    open_symbols = {
+        s for s, p in load_positions(data_dir, account_id).items() if p["qty"] > 0
+    }
+    symbols = [s for s in closed if s not in open_symbols]
+    if not symbols:
+        return []
+
+    # 昨收: 有实时价用实时价对应的昨收, 否则用最近两根日线
+    hist: dict[str, dict] = {}
+    asset_types = {s: meta.get(s, {}).get("asset_type", "stock") for s in symbols}
+    try:
+        hist = recent_close_history(data_dir, symbols, asset_types)
+    except Exception as e:  # noqa: BLE001 — 只是展示口径, 取不到就用成本
+        logger.warning("closed_today 昨收不可用: %s", e)
+
+    out: list[dict] = []
+    for symbol in symbols:
+        rows = closed[symbol]
+        qty = sum(r["qty"] for r in rows)
+        if qty <= 0:
+            continue
+        cost_total = sum(r["cost_part"] for r in rows)
+        proceeds_total = sum(r["proceeds_part"] for r in rows)
+        pnl = proceeds_total - cost_total
+        info = hist.get(symbol) or {}
+        live = (price_map or {}).get(symbol)
+        if live is not None:
+            prev = info.get("prev") if str(info.get("date") or "") >= today else info.get("last")
+        else:
+            prev = info.get("prev")
+        day_pnl = 0.0
+        for r in rows:
+            if r["from_today_buy"]:
+                basis = r["cost_part"] / r["qty"] if r["qty"] else 0.0
+            elif prev and prev > 0:
+                basis = float(prev)
+            else:
+                basis = r["cost_part"] / r["qty"] if r["qty"] else 0.0
+            day_pnl += r["proceeds_part"] - basis * r["qty"]
+        out.append({
+            "symbol": symbol,
+            "name": meta.get(symbol, {}).get("name"),
+            "asset_type": meta.get(symbol, {}).get("asset_type", "stock"),
+            "qty": qty,
+            "open_date": min(r["open_date"] for r in rows),
+            "close_date": today,
+            "avg_cost": round(cost_total / qty, 4) if qty else 0.0,
+            "sell_price": round(proceeds_total / qty, 4) if qty else 0.0,
+            "pnl": round(pnl, 2),
+            "pnl_pct": round(pnl / cost_total * 100, 2) if cost_total else 0.0,
+            "day_pnl": round(day_pnl, 2),
+            "day_pnl_pct": round(day_pnl / (cost_total or 1) * 100, 2) if cost_total else 0.0,
+            "prev_close": round(float(prev), 4) if prev else None,
+            "hold_days": _days_between(min(r["open_date"] for r in rows), today),
+            "reasons": [r["reason"] for r in rows if r["reason"]],
+        })
+    out.sort(key=lambda r: abs(r["day_pnl"]), reverse=True)
+    return out
 
 
 def max_drawdown(nav_values: list[float]) -> float | None:

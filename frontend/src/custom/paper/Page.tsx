@@ -18,7 +18,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import * as echarts from 'echarts'
 import { Banknote, CalendarClock, ChevronDown, ChevronUp, CircleDollarSign, GitCompare, History, ListChecks, Pause, PieChart, Play, Plus, RefreshCw, RotateCcw, Settings, ShieldAlert, SlidersHorizontal, Trash2, TrendingUp, Wallet, X, Zap } from 'lucide-react'
 import { createPortal } from 'react-dom'
-import { api, type PaperCompareRow, type PaperFill, type PaperHolding, type PaperOrder, type PaperRound } from '@/lib/api'
+import { api, type PaperClosedToday, type PaperCompareRow, type PaperFill, type PaperHolding, type PaperOrder, type PaperOrderDetail, type PaperRound } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { selectableStrategies, strategyOptionLabel } from '@/lib/strategyLibrary'
 import { useQuoteStatus } from '@/lib/useSharedQueries'
@@ -30,6 +30,9 @@ import { Modal } from '@/components/Modal'
 import { StrategyExecutionPanel } from './StrategyExecutionPanel'
 import { PlanPanel } from './PlanPanel'
 import { executionApi, executionListKey } from './executionClient'
+import { detailLines, detailTitle } from './detailText'
+import { closedHoldText, closedReasonsText, closedTotals } from './closedToday'
+import { pendingTodayBadge } from './pendingToday'
 
 const ORDER_TYPE_LABEL: Record<string, string> = {
   market: '即时',
@@ -47,6 +50,40 @@ const STATUS_LABEL: Record<string, string> = {
 function fmtMoney(v: number | null | undefined, digits = 2) {
   if (v == null || Number.isNaN(Number(v))) return '--'
   return Number(v).toLocaleString('zh-CN', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+}
+
+/** 「依据」小徽标 + 悬停浮层 (没有可展示内容时整个不渲染, v0.3.60) */
+function DetailBadge({ detail, align = 'left' }: { detail?: PaperOrderDetail | null; align?: 'left' | 'right' }) {
+  const [open, setOpen] = useState(false)
+  const lines = detailLines(detail)
+  if (lines.length === 0) return null
+  return (
+    <span
+      className="relative shrink-0"
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+    >
+      <span
+        className="cursor-help rounded-full border border-border px-1.5 py-px text-[10px] leading-4 text-muted transition-colors hover:border-accent/40 hover:text-accent"
+        title={lines.join('\n')}
+      >
+        依据
+      </span>
+      {open && (
+        <div
+          className={cn(
+            'absolute top-full z-30 mt-1 w-72 space-y-0.5 rounded-modal border border-border bg-surface p-2.5 text-[11px] leading-4 shadow-lg',
+            align === 'right' ? 'right-0' : 'left-0',
+          )}
+        >
+          <div className="mb-1 font-medium text-foreground">{detailTitle(detail)}</div>
+          {lines.map((ln, i) => (
+            <div key={i} className="text-muted">{ln}</div>
+          ))}
+        </div>
+      )}
+    </span>
+  )
 }
 
 /** 账户 id: 字母数字开头短横线/下划线, 与后端校验一致 */
@@ -2589,6 +2626,9 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
   }
 
   const holdings: PaperHolding[] = ov.holdings ?? []
+  // v0.3.61: 今日已清仓 (当天卖光的票), 附带两个汇总数用于卡片右上角
+  const closedToday: PaperClosedToday[] = ov.closed_today ?? []
+  const closedSum = closedTotals(closedToday)
   // 全状态订单流水 (含已成交), 默认收最近 20 条, 可展开全部
   const allOrders: PaperOrder[] = ordersQ.data?.orders ?? []
   const orders = showAllOrders ? allOrders : allOrders.slice(0, 20)
@@ -2798,6 +2838,76 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
               )}
             </div>
 
+            {/* v0.3.61 (用户 m37052): 当日卖光的票一卖掉就从持仓表消失, 看不到赚了多少。
+                仿同花顺手机版单独列一期: 这趟总盈亏 + 今日盈亏 两个口径。 */}
+            {closedToday.length > 0 && (
+              <div className="rounded-card border border-border bg-surface p-4">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div className="text-sm font-medium">
+                    今日已清仓 <span className="ml-1 text-[10px] text-muted">{closedToday.length} 只 · 今日卖完</span>
+                  </div>
+                  <div className="text-[10px] text-muted">
+                    合计：今日 <span className={priceColorClass(closedSum.daySum)}>{(closedSum.daySum >= 0 ? '+' : '') + fmtMoney(closedSum.daySum, 0)}</span>
+                    {' · '}这趟 <span className={priceColorClass(closedSum.pnlSum)}>{(closedSum.pnlSum >= 0 ? '+' : '') + fmtMoney(closedSum.pnlSum, 0)}</span>
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="mt-2 w-full text-xs">
+                    <thead className="sticky top-0 bg-surface">
+                      <tr className="text-left text-[10px] text-muted">
+                        <th className="py-1.5 font-normal">代码</th>
+                        <th className="py-1.5 text-right font-normal" title="今日卖出的股数">卖出数量</th>
+                        <th className="py-1.5 text-right font-normal" title="卖出部分的买入成本均价(含买入费)">成本</th>
+                        <th className="py-1.5 text-right font-normal" title="今日卖出均价(已扣卖出费)">卖出价</th>
+                        <th className="py-1.5 text-right font-normal" title="今日盈亏 = 卖出净额 − 昨收×股数; 当天买当天卖的基准用买入价">今日盈亏</th>
+                        <th className="py-1.5 text-right font-normal" title="这趟总盈亏 = 卖出净额 − 买入成本(含费用), 与「今日盈亏」不同">这趟总盈亏</th>
+                        <th className="py-1.5 text-right font-normal" title="从建仓日到今天的自然日数">持有</th>
+                        <th className="py-1.5 font-normal" title="触发卖出的条件(来自交易计划/自动跟单)">卖出条件</th>
+                      </tr>
+                    </thead>
+                    <tbody className="font-mono">
+                      {closedToday.map(c => (
+                        <tr key={`${c.symbol}-${c.open_date}`} className="border-t border-border/50 transition-colors hover:bg-elevated/40">
+                          <td className="py-1.5 font-sans">
+                            {c.symbol}
+                            {(c.name || symbolNames[c.symbol]) && (
+                              <span className="ml-1.5 text-[10px] text-muted">{c.name || symbolNames[c.symbol]}</span>
+                            )}
+                          </td>
+                          <td className="py-1.5 text-right">{c.qty}</td>
+                          <td className="py-1.5 text-right text-muted">{fmtMoney(c.avg_cost, 3)}</td>
+                          <td className="py-1.5 text-right text-muted">{fmtMoney(c.sell_price, 3)}</td>
+                          <td
+                            className={cn('py-1.5 text-right', priceColorClass(c.day_pnl))}
+                            title={c.prev_close != null
+                              ? `昨收 ${fmtMoney(c.prev_close, 3)}`
+                              : '当天买入又卖出, 基准用买入价'}
+                          >
+                            {(c.day_pnl >= 0 ? '+' : '') + fmtMoney(c.day_pnl, 0)}
+                            {c.day_pnl_pct != null && <span className="ml-1 text-[10px] opacity-70">({fmtPct(c.day_pnl_pct / 100)})</span>}
+                          </td>
+                          <td className={cn('py-1.5 text-right', priceColorClass(c.pnl))}>
+                            {(c.pnl >= 0 ? '+' : '') + fmtMoney(c.pnl, 0)}
+                            <span className="ml-1 text-[10px] opacity-70">({fmtPct(c.pnl_pct / 100)})</span>
+                          </td>
+                          <td className="py-1.5 text-right text-muted" title={`建仓 ${c.open_date}`}>{closedHoldText(c.hold_days)}</td>
+                          <td className="max-w-[260px] py-1.5 font-sans text-[10px] text-muted">
+                            {closedReasonsText(c.reasons) === '—'
+                              ? '—'
+                              : <span className="line-clamp-2" title={closedReasonsText(c.reasons)}>{closedReasonsText(c.reasons)}</span>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="mt-2 text-[10px] text-muted">
+                  口径：<b>今日盈亏</b> = 卖出净额 − 昨收×股数（当天买当天卖的用买入价当基准，只算今天这段涨跌）；
+                  <b>这趟总盈亏</b> = 卖出净额 − 买入成本（含买卖两边费用），是从建仓到今天这一整趟的结果。两个数不同是正常的。
+                </div>
+              </div>
+            )}
+
             {/* 订单 / 成交 / 回合明细 */}
             <div className="rounded-card border border-border bg-surface p-4">
               <div className="flex flex-wrap items-center gap-2">
@@ -2876,9 +2986,30 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                           排队 {o.postponed}/3
                         </span>
                       )}
+                      {o.status === 'pending' && (() => {
+                        // v0.3.63: reason 是被拒那天的旧文案, 这里按今天的日线给出
+                        // 「今天到底能不能成交」——否则界面整日显示昨天的跌停价,
+                        // 看着像一直挂着昨天的价格卖不出去。
+                        const badge = pendingTodayBadge(o.today, o.side)
+                        if (!badge) return null
+                        return (
+                          <span
+                            className={cn(
+                              'shrink-0 rounded-full px-1.5 py-px text-[10px] leading-4 whitespace-nowrap',
+                              badge.tone === 'ok' ? 'bg-bull/10 text-bull'
+                                : badge.tone === 'blocked' ? 'bg-warning/10 text-warning'
+                                : 'bg-elevated text-muted',
+                            )}
+                            title={badge.title}
+                          >
+                            {badge.label}
+                          </span>
+                        )
+                      })()}
                       <span className="min-w-0 flex-1 truncate text-[11px] text-muted" title={o.reason ?? undefined}>
                         {o.status === 'filled' && o.fill_price != null ? `@ ${fmtMoney(o.fill_price, 3)}` : o.reason ?? ''}
                       </span>
+                      <DetailBadge detail={o.detail} align="right" />
                       {o.status === 'pending' && (
                         <button onClick={() => cancelM.mutate(o.id)} className="shrink-0 rounded p-0.5 text-muted hover:text-foreground" title="撤单">
                           <X className="h-3.5 w-3.5" />
@@ -2907,6 +3038,7 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                           <span className="w-16 shrink-0 text-right">{f.qty}</span>
                           <span className="w-20 shrink-0 text-right">@ {fmtMoney(f.price, 3)}</span>
                           <span className="w-16 shrink-0 text-right text-muted">费 {fmtMoney(f.fee)}</span>
+                          <DetailBadge detail={f.detail} align="right" />
                         </>
                       )}
                     </div>
@@ -2927,6 +3059,7 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                           <th className="py-1.5 text-right font-normal">持有天数</th>
                           <th className="py-1.5 text-right font-normal">回合盈亏</th>
                           <th className="py-1.5 text-right font-normal">收益率</th>
+                          <th className="py-1.5 text-left font-normal pl-3">买入理由 / 卖出条件</th>
                         </tr>
                       </thead>
                       <tbody className="font-mono">
@@ -2945,6 +3078,15 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                             </td>
                             <td className={cn('py-1.5 text-right', priceColorClass(rt.pnl_pct))}>
                               {fmtPct(rt.pnl_pct / 100)}
+                            </td>
+                            <td className="py-1.5 pl-3 font-sans">
+                              <div className="flex flex-wrap items-center gap-1">
+                                <DetailBadge detail={rt.open_detail} />
+                                <DetailBadge detail={rt.close_detail} />
+                                {!rt.open_detail && !rt.close_detail && (
+                                  <span className="text-[10px] text-muted" title="该回合成交早于 v0.3.60, 当时没有记录依据">—</span>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         ))}

@@ -14,6 +14,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from app.market_time import cn_today
 from app.strategy import paper
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,17 @@ def _fill_holding_names(request: Request, holdings: list[dict]) -> None:
     前端只显示代码, 不影响任何数值口径。
     """
     _fill_names_in_place(request, holdings)
+
+
+def _closed_today_for(
+    data_dir: Path, acc_id: str, price_map: dict[str, float] | None,
+) -> list[dict]:
+    """今日已清仓列表 (v0.3.61); 任何异常都退回空列表, 不影响总览其它字段。"""
+    try:
+        return paper.closed_today(data_dir, price_map, account_id=acc_id)
+    except Exception as e:  # noqa: BLE001 — 展示增强, 失败退化为不显示
+        logger.warning("paper closed_today 计算失败: %s", e)
+        return []
 
 
 def _fill_names_in_place(request: Request, rows: list[dict]) -> None:
@@ -318,6 +330,11 @@ def overview(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     if ov.get("initialized") and ov.get("holdings"):
         _join_holding_plans(data_dir, acc_id, ov["holdings"])
         _fill_holding_names(request, ov["holdings"])
+    # v0.3.61 (用户 m37052): 当天卖光的票单独列出来, 否则一卖掉就从界面消失,
+    # 看不出「今天赚了多少 / 这趟总共赚了多少」。
+    daily_closed = _closed_today_for(data_dir, acc_id, None)
+    if daily_closed:
+        _fill_names_in_place(request, daily_closed)
 
     # 盘中实时估算: 从行情服务的当日 enriched 快照取 raw_close (软失败, 降级日线)
     qs = getattr(request.app.state, "quote_service", None)
@@ -332,9 +349,13 @@ def overview(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
                 if live.get("holdings"):
                     _join_holding_plans(data_dir, acc_id, live["holdings"])
                     _fill_holding_names(request, live["holdings"])
+                live["closed_today"] = _closed_today_for(data_dir, acc_id, snapshot)
+                if live["closed_today"]:
+                    _fill_names_in_place(request, live["closed_today"])
                 return live
         except Exception as e:
             logger.warning("paper overview 实时估算失败, 降级日线口径: %s", e)
+    ov["closed_today"] = daily_closed
     return ov
 
 
@@ -359,10 +380,28 @@ def create_order(request: Request, body: OrderModel, account: str = Query(paper.
 
 @router.get("/orders")
 def list_orders(request: Request, status: str | None = None, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
-    orders = paper.load_orders(_data_dir(request), _acc(request, account))
+    data_dir = _data_dir(request)
+    acc_id = _acc(request, account)
+    orders = paper.load_orders(data_dir, acc_id)
     if status:
         orders = [o for o in orders if o["status"] == status]
     orders.sort(key=lambda o: o["created_at"], reverse=True)
+    # v0.3.63: 涨跌停排队的单子, reason 里留的是被拒**那天**的文案, 之后每天重试都在
+    # _fill_order 内部重算却不刷新 reason —— 界面上一张昨天排队的单到今天仍显示昨天的
+    # 跌停价, 用户无法判断今天能不能卖出。这里给每张 pending 单补一份「今天的实测判
+    # 定」, 只读、不撮合、不改任何状态。
+    try:
+        today = cn_today().isoformat()
+        for o in orders:
+            if o.get("status") != "pending":
+                continue
+            try:
+                o["today"] = paper.pending_today_hint(data_dir, o, today, acc_id)
+            except Exception as e:  # noqa: BLE001 - 展示增强失败不影响订单列表
+                logger.warning("pending_today_hint 失败 %s: %s", o.get("id"), e)
+                o["today"] = None
+    except Exception as e:  # noqa: BLE001
+        logger.warning("pending today 判读失败: %s", e)
     return {"orders": orders}
 
 
@@ -873,6 +912,18 @@ def list_plans(
     # 0.3.47: 存量自动计划的 name 多为 None (补建时没传), 计划表只剩代码;
     # 与持仓走同一套三步兜底 (行内 → 维表 → 腾讯快照), 纯展示、不改数值。
     _fill_names_in_place(request, plans)
+    # 0.3.55 (用户 m33408): 计划里的 pos_pct 是「建仓那天」算出来就冻结的数字,
+    # 而「今日上限」每次刷新重算 —— 两个不同时刻的数放一起比, 用户会以为算错了。
+    # 这里补一个 pos_pct_today = 用**今天**的情绪周期按同一公式重算的仓位,
+    # 纯展示 (不落盘、不影响买卖数量), 前端据此判断 plan_fillable_today。
+    from app.strategy import trade_plan as _tp
+
+    state_now = _tp.latest_state(_data_dir(request))
+    for plan in plans:
+        try:
+            plan["pos_pct_today"] = _tp.plan_pos_today(plan, state_now)["pos_pct"]
+        except Exception:  # noqa: BLE001 — 展示字段算不出来不影响计划本身
+            plan["pos_pct_today"] = None
     return {"plans": plans, "total": len(plans)}
 
 
@@ -978,6 +1029,8 @@ def create_plans_from_strategy(
         "plans": created,
         "skipped": list(getattr(created, "skipped", None) or []),
         "state": state,
+        "state_freshness": dict(getattr(created, "state_freshness", None)
+                                or trade_plan.state_freshness(state)),
         "entry_mode": mode or cfg["default_entry_mode"],
         "as_of": str(getattr(result, "as_of", "") or ""),
         "rows": len(getattr(result, "rows", None) or []),
@@ -1040,6 +1093,8 @@ def get_plan_config(
         "cfg": cfg,
         "labels": paper_plans.labels(),
         "state": state,
+        # v0.3.54: 情绪周期是不是「今天」的 —— 前端据此提示「先不买, 等 09:35 更新」
+        "state_freshness": trade_plan.state_freshness(state),
         # 只数上限缩放口径 (前端展示「只数 5 → 本期最多 2 只」)
         "holdings": trade_plan.effective_holdings_limit(
             cfg, state, timing_exposure=timing.get("exposure")
@@ -1111,6 +1166,10 @@ def create_plans_from_rows(
         "plans": created,
         "skipped": list(getattr(created, "skipped", None) or []),
         "state": state,
+        # v0.3.54: 情绪周期是否为「今天这一轮」。ready=False 时计划照建, 但要等
+        # 当天数据补算完 (约 09:35) 才会买入 —— 前端据此给黄色提示。
+        "state_freshness": dict(getattr(created, "state_freshness", None)
+                                or trade_plan.state_freshness(state)),
         "entry_mode": mode or cfg["default_entry_mode"],
         "source": body.source or "screener",
         "holdings_limit": holdings.get("limit"),

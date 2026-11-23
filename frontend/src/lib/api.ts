@@ -1465,6 +1465,15 @@ export interface PaperCompareRow {
   day_pnl_pct?: number | null
 }
 
+/**
+ * 订单/成交的「决策依据」快照 (v0.3.60, 用户 m36301)。
+ * 后端只在 `create_order(detail=...)` 时落盘, 老数据没有该字段 → 一律判空。
+ * 常见键: kind(plan_buy/plan_sell/auto_buy/auto_sell/manual) / reason / trigger /
+ * zone / entry_mode / coefficient / coefficient_reason / stop / target1 / target2 /
+ * rule_name / event_type / event_label / day_high / pnl_pct 等。
+ */
+export type PaperOrderDetail = Record<string, unknown>
+
 /** FIFO 配对回合 (GET /api/paper/rounds): 开仓成本含买入费, 平仓净额扣卖出费 */
 export interface PaperRound {
   symbol: string
@@ -1474,6 +1483,10 @@ export interface PaperRound {
   pnl: number
   pnl_pct: number
   holding_days: number
+  /** v0.3.60: 开仓那笔成交的依据快照 (老台账为 null) */
+  open_detail?: PaperOrderDetail | null
+  /** v0.3.60: 平仓那笔成交的依据快照 (老台账为 null) */
+  close_detail?: PaperOrderDetail | null
 }
 
 /** 对比批量创建的单个来源 (POST /api/paper/arena/batch_create) */
@@ -1529,6 +1542,34 @@ export interface PaperNavItem {
   benchmark_close?: number
 }
 
+/** v0.3.61: 今日已清仓的标的(当天卖光) —— 卖掉后就不在持仓表里了, 单独列出来
+ *  才能看到「今天赚了多少 / 这趟总共赚了多少」。仿同花顺手机版。 */
+export interface PaperClosedToday {
+  symbol: string
+  name?: string | null
+  asset_type: string
+  /** 今日卖出的股数 */
+  qty: number
+  /** 本轮建仓日(最早一批买入) */
+  open_date: string
+  /** 清仓日(=今天) */
+  close_date: string
+  /** 卖出部分的买入成本均价(含买入费) */
+  avg_cost: number
+  /** 今日卖出均价(扣卖出费) */
+  sell_price: number
+  /** 这趟总盈亏 = 卖出净额 − 买入成本(含费用) */
+  pnl: number
+  pnl_pct: number
+  /** 今日盈亏 = 卖出净额 − 昨收×股数; 当天买当天卖的基准用买入价 */
+  day_pnl: number
+  day_pnl_pct: number
+  prev_close?: number | null
+  hold_days?: number
+  /** 触发卖出的原因(来自 order detail 的 trigger/reason) */
+  reasons?: string[]
+}
+
 export interface PaperOverview {
   initialized: boolean
   account_id?: string
@@ -1548,6 +1589,8 @@ export interface PaperOverview {
   /** v0.3.46: 估值口径来源 live(盘中实时) / daily(最近日线收盘) / cost(成本价降级) */
   price_source?: 'live' | 'daily' | 'cost'
   holdings?: PaperHolding[]
+  /** v0.3.61: 今日已清仓列表(当天卖光的票), 无则为空 */
+  closed_today?: PaperClosedToday[]
   fees?: { commission_pct: number; stamp_tax_pct: number; slippage_bps: number }
 }
 
@@ -1567,6 +1610,32 @@ export interface PaperOrder {
   fill_price?: number | null
   fees?: number | null
   reason?: string | null
+  /** v0.3.60: 这笔单为什么下 / 什么条件触发 (落盘快照, 老订单为 null) */
+  detail?: PaperOrderDetail | null
+  /** v0.3.63: pending 单「今天到底能不能成交」的实时判读 (只读, 不撮合) */
+  today?: PaperOrderToday | null
+}
+
+/** v0.3.63: 涨跌停排队的单子, reason 里留的是被拒那天的旧文案; 这里给今天的实测判定。 */
+export interface PaperOrderToday {
+  /** 判定的交易日 (YYYY-MM-DD) */
+  day: string
+  /** 今日开盘价 (无日K时 null) */
+  open?: number | null
+  /** 今日收盘价 (无日K时 null) */
+  close?: number | null
+  /** 昨收 (昨收缺失时 null) */
+  prev_close?: number | null
+  /** 今日涨停价 */
+  up?: number | null
+  /** 今日跌停价 */
+  down?: number | null
+  /** 今天能不能成交; null = 无法判断 (还没日K) */
+  fillable?: boolean | null
+  /** 被封住时的原因, 如「今日跌停 14.80」 */
+  blocked?: string
+  /** 人话说明, 如「今日按 15.91 可成交, 盘后结算时入账」 */
+  note?: string
 }
 
 export interface PaperAutoRule {
@@ -1603,6 +1672,8 @@ export interface PaperFill {
   factor?: number
   qty_before?: number
   cost_before?: number
+  /** v0.3.60: 成交时的依据快照 (随订单透传, 老台账为 null) */
+  detail?: PaperOrderDetail | null
 }
 
 // ===== 模拟盘交易计划 (paper plans) =====
@@ -1630,6 +1701,11 @@ export interface PaperPlan {
   atr?: number | null
   atr_pct?: number | null
   pos_pct?: number | null
+  /**
+   * 按**今天**的情绪周期重算的仓位 (v0.3.55)。
+   * pos_pct 是建仓那天冻结的数, 这个数是"若今天建仓该占多少", 纯展示、不落盘。
+   */
+  pos_pct_today?: number | null
   qty_planned?: number | null
   qty_filled?: number | null
   entry_price?: number | null
@@ -1692,6 +1768,20 @@ export interface PaperPlanCfg {
   max_symbols?: number
   /** 人为闸门: 总仓位上限 %, 100 = 不限 (默认) */
   max_total_exposure_pct?: number
+  /** v0.3.56: 当前仓位超过「今日上限」时自动减仓的总开关 */
+  trim_over_cap_enabled?: boolean
+  /** v0.3.56: 减到上限的百分之多少 (100 = 刚好贴住上限) */
+  trim_to_cap_ratio?: number
+  /** v0.3.56: 冲高回落保护总开关 */
+  trail_from_high_enabled?: boolean
+  /** v0.3.56: 从当日最高价回落多少 % 就卖 */
+  trail_from_high_pct?: number
+  /** v0.3.56: 当日最高价至少浮盈多少 % 才算「真的冲高过」 */
+  trail_min_profit_pct?: number
+  /** v0.3.56: 触发时卖掉持仓的百分之多少 (50 = 先卖一半) */
+  trail_from_high_ratio?: number
+  /** v0.3.56: 阈值是否随大盘情绪收紧/放松 */
+  trail_regime_adjust?: boolean
   /** 策略→计划的默认买入执行方式 (zone/next_open/market) */
   default_entry_mode?: PaperPlanEntryMode
 }
@@ -1760,11 +1850,26 @@ export interface PaperPlanFromStrategyPayload {
   entry_mode?: PaperPlanEntryMode
 }
 
+/**
+ * 情绪周期是否已是「今天这一轮」(v0.3.54)。
+ * ready=false 时: 计划照建, 但要等当天情绪周期补算完 (每日约 09:35) 才买入。
+ */
+export interface PaperStateFreshness {
+  ready: boolean
+  /** 当前 regime 最后一行的日期 (YYYY-MM-DD) */
+  date?: string | null
+  /** 今天 (YYYY-MM-DD) */
+  today?: string | null
+  /** 没就绪时的中文原因, 可直接展示给用户 */
+  reason?: string | null
+}
+
 export interface PaperPlanFromStrategyResponse {
   ok: boolean
   created: number
   plans: PaperPlan[]
   state: PaperRegimeState | null
+  state_freshness?: PaperStateFreshness
 }
 
 export interface PaperPlanConfigResponse {
@@ -1775,6 +1880,8 @@ export interface PaperPlanConfigResponse {
   holdings?: PaperPlanHoldings
   /** 大盘择时系数 (risk_on 1.0 / weak 0.65 / risk_off 0.35), 后端算好 */
   timing?: PaperPlanTiming
+  /** 情绪周期是否已是今天 (v0.3.54) */
+  state_freshness?: PaperStateFreshness
 }
 
 /** 「优中选优」只数缩放口径 */
@@ -1896,6 +2003,8 @@ export interface PaperPlanFromRowsResponse {
   /** 没建成的标的及原因 (同标的有活跃计划 / 股数不足一手) */
   skipped: PaperPlanSkip[]
   state: PaperRegimeState | null
+  /** 情绪周期是否已是今天 (v0.3.54); false 时计划已建但先不买 */
+  state_freshness?: PaperStateFreshness
   /** 实际生效的买入执行方式 (后端回显) */
   entry_mode?: PaperPlanEntryMode
   source?: string
@@ -3014,6 +3123,12 @@ export interface Preferences {
   pipeline_pull_a_share: boolean
   pipeline_pull_etf: boolean
   pipeline_pull_index: boolean
+  /**
+   * v0.3.64 只算不拉: 打开后盘后管道完全不发起外部拉取(日K/指数/ETF/除权/维表),
+   * 只用本地已有分区跑 enriched / 情绪周期 / 模拟盘结算。
+   * 用于同一份共享数据供给多个实例(如 NAS 923 → 1923 rsync)时避免重复拉数抢配额。
+   */
+  pipeline_pull_only_local: boolean
   pipeline_regime_enabled: boolean
   regime_batch_days: number
   regime_warmup_days: number
@@ -3612,6 +3727,20 @@ export const api = {
     request<{ pipeline_regime_enabled: boolean }>('/api/settings/preferences/pipeline-regime-enabled', {
       method: 'PUT',
       body: JSON.stringify({ pipeline_regime_enabled: enabled }),
+    }),
+  /**
+   * v0.3.64 只算不拉开关。开启时后端会同时把三个 pull 开关落成 false,
+   * 返回值带回它们的最新状态, 便于界面直接刷新。
+   */
+  updatePipelinePullOnlyLocal: (enabled: boolean) =>
+    request<{
+      pipeline_pull_only_local: boolean
+      pipeline_pull_a_share: boolean
+      pipeline_pull_etf: boolean
+      pipeline_pull_index: boolean
+    }>('/api/settings/preferences/pipeline-pull-only-local', {
+      method: 'PUT',
+      body: JSON.stringify({ pipeline_pull_only_local: enabled }),
     }),
   updateRegimeBatchParams: (params: { batch_days?: number; warmup_days?: number }) =>
     request<{ regime_batch_days: number; regime_warmup_days: number }>('/api/settings/preferences/regime-batch-params', {

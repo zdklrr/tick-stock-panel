@@ -8,7 +8,7 @@
  */
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Gauge, LoaderCircle, Plus, RefreshCw, ShoppingCart, SlidersHorizontal, Wand2, X } from 'lucide-react'
+import { Clock, Gauge, LoaderCircle, Plus, RefreshCw, ShoppingCart, SlidersHorizontal, Wand2, X } from 'lucide-react'
 import {
   api,
   type PaperPlan,
@@ -17,6 +17,7 @@ import {
   type PaperPlanEntryMode,
   type PaperPlanLabels,
   type PaperRegimeState,
+  type PaperStateFreshness,
 } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { cn } from '@/lib/cn'
@@ -121,6 +122,7 @@ function TodayDecision({
   cfg,
   labels,
   state,
+  freshness,
   openPlans,
   positionPct,
 }: {
@@ -128,6 +130,8 @@ function TodayDecision({
   cfg: PaperPlanCfg
   labels: PaperPlanLabels
   state: PaperRegimeState | null
+  /** 情绪周期是否已是今天 (v0.3.54): 不是今天 → 买入会等数据补算 */
+  freshness?: PaperStateFreshness
   /** 未了结计划 (pending + bought + holding) */
   openPlans: PaperPlan[]
   /** 当前仓位 % (市值 / 总资产); 无概览时为 null */
@@ -143,8 +147,12 @@ function TodayDecision({
 
   const holding = openPlans.filter(p => p.status === 'bought' || p.status === 'holding').length
   const pending = openPlans.filter(p => p.status === 'pending').length
-  // 计划仓位合计: pos_pct 是后端已乘过大盘/外围系数的最终仓位, 这里只做求和
-  const planPosPct = openPlans.reduce((s, p) => s + (p.pos_pct ?? 0), 0)
+  // 计划仓位 (v0.3.55, 用户 m33408):
+  //   建仓时冻结 = Σ pos_pct  (建计划那天算的, 之后不变)
+  //   按今天重算 = Σ pos_pct_today (用今天情绪周期套同一公式, 后端算好直接读)
+  // 界面主展示「按今天重算」, 冻结值作为对照显示, 这样和「今日上限」才是同一时刻口径。
+  const planPosFrozen = openPlans.reduce((s, p) => s + (p.pos_pct ?? 0), 0)
+  const planPosPct = openPlans.reduce((s, p) => s + (p.pos_pct_today ?? p.pos_pct ?? 0), 0)
   const noFill = openPlans.length > 0 && holding === 0
 
   // 今日上限 Y%: 优先用后端综合建议 (择时 × 情绪周期 × 外围风险, 已夹在 15%~120%);
@@ -199,11 +207,38 @@ function TodayDecision({
           <span className="ml-1 text-[10px]">（满仓=100%）</span>
           {advice?.label && <span className="ml-1 text-[10px]">· {advice.label}</span>}
         </div>
+        {/* 行3b: 情绪周期新鲜度 (v0.3.54) —— 只有没更新到今天时才提醒, 避免平时刷屏 */}
+        {freshness && freshness.ready === false && (
+          <div className="flex items-start gap-1 text-warning" title={freshness.reason ?? ''}>
+            <Clock className="mt-[2px] h-3 w-3 shrink-0" />
+            <span className="text-[11px]">
+              情绪周期还是 <span className="font-mono">{freshness.date ?? '—'}</span> 的,
+              今天这一轮还没算出来 —— <span className="text-foreground">买入会先等它更新</span>
+              （每天开盘后约 09:35），到点自动买入，不用手动重试
+            </span>
+          </div>
+        )}
         {/* 行4: 计划只数与计划仓位 */}
         <div>
           计划 <span className="font-mono text-foreground">{openPlans.length}</span> 只（持有 {holding} / 待买 {pending}）·
-          计划仓位 <span className="font-mono text-foreground">{num(planPosPct, 1)}%</span>
+          计划仓位(按今天) <span className="font-mono text-foreground">{num(planPosPct, 1)}%</span>
+          {Math.abs(planPosFrozen - planPosPct) >= 0.05 && (
+            <span className="ml-1 text-[10px] text-muted" title="建计划那天冻结的仓位, 之后不随大盘变化">
+              （建仓时冻结 {num(planPosFrozen, 1)}%）
+            </span>
+          )}
         </div>
+        {/* 行4b: 超额提示 (v0.3.56) —— 当前仓位 > 今日上限时会自动减仓到上限 */}
+        {positionPct != null && positionPct > capPct + 0.05 && (
+          <div className="text-warning" title="v0.3.56: 超出今日上限会自动减仓回到上限(卖到刚好不超); 止损/移动止损/目标位仍优先">
+            当前仓位 <span className="font-mono">{num(positionPct, 1)}%</span> 超出今日上限{' '}
+            <span className="font-mono">{num(capPct, 1)}%</span> 共{' '}
+            <span className="font-mono">{num(positionPct - capPct, 1)}</span> 个百分点 ——
+            <span className="text-foreground">今天不再新买</span>，并会
+            <span className="text-foreground">自动减仓回到 {num(capPct, 1)}%</span>
+            （优先卖有浮盈的；止损/目标位仍最优先）
+          </div>
+        )}
         {/* 行5: 本轮成交情况 + 缩量系数 */}
         <div>
           本轮{' '}
@@ -236,8 +271,13 @@ function TodayDecision({
         </div>
       </div>
       <div className="mt-1 text-[10px] leading-relaxed text-muted/80">
-        口径: 今日上限取自 /api/risk/advice 的综合建议仓位(择时 × 情绪周期 × 外围风险, 已夹 15%~120%), 再受「计划参数 → 总仓位上限」约束;
-        缩量系数取本轮下单实际应用的择时系数; 单笔风险系数取账户净值回撤系数。
+        口径 —— 三个数是三个不同时刻的数, 不要互相比较大小:
+        <br />· <span className="text-secondary">当前仓位</span> = 持仓市值 ÷ 总资产 (实时, 含浮盈, 会随行情涨跌自己变大)
+        <br />· <span className="text-secondary">计划仓位</span> = Σ 每只计划的仓位; 「按今天」用今天的情绪周期重算「若今天建仓该占多少」, 「建仓时冻结」是建仓那天定下的数(之后不变)
+        <br />· <span className="text-secondary">今日上限</span> = /api/risk/advice 的综合建议仓位(择时 × 情绪周期 × 外围风险, 夹 15%~120%), 再受「计划参数 → 总仓位上限」约束 —— 它管的是<span className="text-foreground">今天还能不能新买</span>, 以及<span className="text-foreground">超了要不要减仓</span>
+        <br />· <span className="text-secondary">卖出优先级</span>: 止损 &gt; 移动止损 &gt; 目标2 &gt; 超额减仓 / 冲高回落 (取卖出量大的) &gt; 目标1 减半
+        <br />· <span className="text-secondary">冲高回落保护</span>: 当日最高价曾浮盈 ≥2% 后, 现价回落到 -2% 就卖一半锁利润; 大盘情绪弱时阈值自动收紧 (weak → 1.2%)
+        <br />缩量系数取本轮下单实际应用的择时系数; 单笔风险系数取账户净值回撤系数。
       </div>
     </div>
   )
@@ -266,6 +306,10 @@ const NUM_FIELDS: Array<{ key: NumericKey; label: string; hint: string; step: st
   { key: 'max_hold_days', label: '最长持有天数', hint: '到期未触发目标则按计划失效处理', step: '1' },
   { key: 'max_symbols', label: '最多持仓只数 (0=不限)', hint: '人为闸门, 默认 0 即不限 —— 仓位由策略与风险自然决定', step: '1' },
   { key: 'max_total_exposure_pct', label: '总仓位上限 % (100=不限)', hint: '人为闸门, 默认 100 即不限 —— 仓位由策略与风险自然决定', step: '5' },
+  { key: 'trim_to_cap_ratio', label: '超额减仓目标 % (相对上限)', hint: '超出今日上限时卖到这个比例: 100=刚好贴住上限, 80=多留缓冲', step: '5' },
+  { key: 'trail_from_high_pct', label: '冲高回落阈值 %', hint: '从当日最高价回落该比例就卖出锁利润; 大盘情绪弱时自动收紧', step: '0.5' },
+  { key: 'trail_min_profit_pct', label: '冲高回落所需浮盈 %', hint: '当日最高价至少浮盈该比例才算「真的冲高过」, 否则不卖', step: '0.5' },
+  { key: 'trail_from_high_ratio', label: '冲高回落卖出比例 %', hint: '触发时卖掉持仓的百分比, 50 = 先卖一半锁利润', step: '10' },
 ]
 
 // 后端缺省值兜底 (老版本 / 刚升级还没回写过 plan_config.json 时)
@@ -281,6 +325,10 @@ const DEFAULTS: Record<NumericKey, number> = {
   max_hold_days: 20,
   max_symbols: 0,
   max_total_exposure_pct: 100.0,
+  trim_to_cap_ratio: 100.0,
+  trail_from_high_pct: 2.0,
+  trail_min_profit_pct: 2.0,
+  trail_from_high_ratio: 50.0,
 }
 
 function PlanCfgModal({
@@ -700,6 +748,7 @@ export function PlanPanel({ acc }: { acc: string }) {
           cfg={cfg}
           labels={labels}
           state={cfgQ.data?.state ?? null}
+          freshness={cfgQ.data?.state_freshness}
           openPlans={openPlans}
           positionPct={positionPct}
         />

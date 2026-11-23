@@ -164,20 +164,72 @@ def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
     return sorted(base)
 
 
-def run_instruments_sync(repo: KlineRepository) -> dict:
+def run_instruments_sync(repo: KlineRepository, *, pull: bool = True) -> dict:
     """盘前同步个股维表。
 
     维表含当日涨跌停价 (limit_up/down), 同步完成后刷新 enriched 内存缓存,
     确保跨天后连板梯队/策略等读到的是基于最新维表的数据 (而非前一交易日残留)。
+
+    pull=False (只算不拉模式, v0.3.64): 不发起外部拉取, 维表由共享同步 (rsync)
+    提供; 但仍要重建内存视图与缓存 —— 否则刚被 rsync 换过的维表要等下一次
+    容器重启才会生效, 当天所有涨跌停判定都会用旧价。
     """
-    rows = instrument_sync.sync_instruments(repo.store.data_dir)
+    if pull:
+        rows = instrument_sync.sync_instruments(repo.store.data_dir)
+    else:
+        logger.info("sync_instruments: skipped (pipeline_pull_only_local=True), 沿用共享同步提供的维表")
+        rows = 0
     _refresh_instruments_view(repo)
     _invalidate("instruments")
     # 维表更新后重建 enriched 缓存 (clear + refresh, 与设置页「清理并刷新」同等效果)
-    if rows > 0:
+    # pull=False 时也要做: rsync 可能刚写过维表, 必须让内存读到新文件。
+    if rows > 0 or not pull:
         repo.clear_cache()
         repo.refresh_cache()
-    return {"instruments_rows": rows}
+    return {"instruments_rows": rows, "pulled": pull}
+
+
+def resolve_pull_plan(
+    only_local: bool,
+    pull_a_share: bool,
+    pull_index: bool,
+    pull_etf: bool,
+    adj_capable: bool,
+    *,
+    override_start_date=None,
+) -> dict:
+    """把「只算不拉」上位开关 + 三个单类型开关折成一份实际要拉什么。
+
+    抽成纯函数便于单测: run_now 是个 1400 行的大函数, 直接给它打桩要模拟
+    大量模块 (且很容易打到真实网络), 而「到底拉什么」就是这个开关的全部语义。
+
+    - override_start_date 非空 = 数据修正, 修正的目的就是补数据, 与「只算不拉」
+      语义冲突 -> 以修正为准 (only_local 被忽略), 否则修正功能会被开关静默阉割。
+    - only_local 为真 = 一律不拉 (维表/日K/除权/指数/ETF 全关), 只跑本地计算。
+    """
+    repair_override = override_start_date is not None
+    only = bool(only_local) and not repair_override
+    if only:
+        return {
+            "only_local": True,
+            "sync_instruments": False,
+            "repair_known_data": False,
+            "a_share": False,
+            "adj_factor": False,
+            "index": False,
+            "etf": False,
+            "override": False,
+        }
+    return {
+        "only_local": False,
+        "sync_instruments": True,
+        "repair_known_data": True,
+        "a_share": bool(pull_a_share) or repair_override,
+        "adj_factor": bool(adj_capable),
+        "index": bool(pull_index),
+        "etf": bool(pull_etf),
+        "override": repair_override,
+    }
 
 
 def run_now(
@@ -204,21 +256,56 @@ def run_now(
     # 管道末尾若非空则抛 PipelineStageError, 让任务终态如实标记为 failed(而非误报成功)。
     stage_errors: list[str] = []
 
+    # 「只算不拉」: 完全不向外部行情源取数 (2026-11-18, 923/1923 运行态隔离)。
+    # 数据由另一实例 rsync 单向提供, 本实例只跑 enriched/regime/mainline/结算。
+    # 背景: 两实例共用同一把 fuyao key, 1923 每次管道都被 429 打死, paper_settle
+    # 建账以来一次都没成功过。打开后所有"拉取"步骤都跳过, 本地计算步骤照常。
+    plan = resolve_pull_plan(
+        _prefs.get_pipeline_pull_only_local(),
+        _prefs.get_pipeline_pull_a_share(),
+        _prefs.get_pipeline_pull_index(),
+        _prefs.get_pipeline_pull_etf(),
+        True,
+        override_start_date=override_start_date,
+    )
+    only_local = plan["only_local"]
+    if only_local:
+        logger.info("pipeline: 只算不拉模式 (pipeline_pull_only_local=True), 跳过全部外部拉取")
+    elif _prefs.get_pipeline_pull_only_local():
+        logger.warning("pipeline: 只算不拉模式下收到数据修正请求, 本次仍按修正拉取")
+
     # Step 0: 先同步个股维表, 再解析标的池 — 确保标的池基于最新 instruments
-    emit("sync_instruments", 2, "同步个股维表…")
-    inst_rows = instrument_sync.sync_instruments(repo.store.data_dir)
-    if inst_rows > 0:
-        _refresh_instruments_view(repo)
-    emit("sync_instruments", 8, f"个股维表同步完成,{inst_rows} 只标的")
-    _invalidate("instruments")
+    if not plan["sync_instruments"]:
+        skipped.append("sync_instruments")
+        emit("sync_instruments", 8, "已跳过个股维表同步(只算不拉模式, 由共享同步提供)")
+        # 不拉, 但要重建内存视图: 共享同步(rsync)可能刚换过维表文件, 不重建的话
+        # 当天全部涨跌停判定都用旧价 (维表带 limit_up/down), 比不刷新更危险。
+        try:
+            _refresh_instruments_view(repo)
+            repo.clear_cache()
+            repo.refresh_cache()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("只算不拉模式重建维表视图失败: %s", e)
+    else:
+        emit("sync_instruments", 2, "同步个股维表…")
+        inst_rows = instrument_sync.sync_instruments(repo.store.data_dir)
+        if inst_rows > 0:
+            _refresh_instruments_view(repo)
+        emit("sync_instruments", 8, f"个股维表同步完成,{inst_rows} 只标的")
+        _invalidate("instruments")
 
     emit("resolve_universe", 9, "解析标的池…")
     universe = _resolve_universe(capset, repo)
     emit("resolve_universe", 10, f"标的池规模:{len(universe)} 只")
 
     # 已知异常不能先进入指标计算, 再在末尾才报失败。修补与自检页面共用链路。
-    from app.services.integrity_check import repair_known_data
-    repair_known_data(repo, capset, on_progress=emit)
+    # 修补本身要重拉数据, 只算不拉模式下跳过 (数据由共享同步保证完整)。
+    if not plan["repair_known_data"]:
+        skipped.append("repair_known_data")
+        logger.info("pipeline: 只算不拉模式跳过已知异常修补 (不重拉数据)")
+    else:
+        from app.services.integrity_check import repair_known_data
+        repair_known_data(repo, capset, on_progress=emit)
 
     # Step 1: 日 K 同步
     #   override_start_date 传入 → 强制 batch 拉取 [override_start_date ~ today] (数据修正)
@@ -266,7 +353,8 @@ def run_now(
 
     # A 股日K拉取开关(默认开);关闭时跳过日K同步,保留已有数据。
     # 数据修正(override_start_date)时即使关闭开关也强制拉取 — 修正就是来补数据的。
-    pull_a_share = _prefs.get_pipeline_pull_a_share()
+    # 只算不拉模式下强制关闭 (此时 override_start_date 已被上面清空, 不会漏拉)。
+    pull_a_share = plan["a_share"]
     if not pull_a_share and not override_start_date:
         emit("sync_daily", 45, "已跳过 A 股日K同步(拉取内容未勾选)")
         logger.info("sync_daily: skipped (pipeline_pull_a_share=False)")
@@ -409,8 +497,14 @@ def run_now(
     written_adj = 0
     affected_symbols: list[str] = []
     adj_provider = _prefs.get_adj_factor_provider()
-    can_sync_adj = capset.has(Cap.ADJ_FACTOR) or adj_provider != "tickflow"
-    if can_sync_adj:
+    can_sync_adj = plan["adj_factor"] and (
+        capset.has(Cap.ADJ_FACTOR) or adj_provider != "tickflow"
+    )
+    if only_local:
+        # 除权因子也是外部拉取; 只算不拉模式下跳过, enriched 用现有因子链。
+        skipped.append("sync_adj")
+        logger.info("sync_adj: skipped (pipeline_pull_only_local=True)")
+    elif can_sync_adj:
         from datetime import datetime, timedelta
         adj_end = datetime.now()
         if daily_range_start is not None:
@@ -602,8 +696,8 @@ def run_now(
     index_count = 0
     etf_count = 0
     etf_adj_symbols = 0
-    pull_index = _prefs.get_pipeline_pull_index()
-    pull_etf = _prefs.get_pipeline_pull_etf()
+    pull_index = plan["index"]
+    pull_etf = plan["etf"]
 
     from app.data_providers import custom as custom_sources
     daily_provider = _prefs.get_daily_data_provider()
@@ -771,33 +865,7 @@ def run_now(
     paper_summary: dict = {}
     try:
         emit("paper_settle", 94, "模拟盘结算…")
-        from app.strategy import paper as paper_trading
-        # 逐账户结算 (账户间订单/台账隔离), 汇总合并供日志与结果展示
-        totals = {"filled": 0, "expired": 0, "corp_actions": 0, "nav": None, "accounts": []}
-        for acc_id in paper_trading.list_account_ids(repo.store.data_dir):
-            s = paper_trading.settle_day(repo.store.data_dir, today.isoformat(), account_id=acc_id)
-            totals["filled"] += s.get("filled", 0)
-            totals["expired"] += s.get("expired", 0)
-            totals["corp_actions"] += s.get("corp_actions", 0)
-            if s.get("nav") is not None:
-                totals["nav"] = s["nav"]
-            totals["accounts"].append({"account": acc_id, **{k: s.get(k) for k in ("filled", "expired", "corp_actions")}})
-        paper_summary = totals
-        if paper_summary.get("filled") or paper_summary.get("corp_actions"):
-            logger.info("paper_settle: %s", paper_summary)
-        # 结算成交留痕 (V3): next_open/close 单的成交发生在盘后管道内, 盘中钩子
-        # 覆盖不到; 管道无 SSE 广播器, 这里补 alert_store 留痕进监控中心即可见。
-        if totals["filled"]:
-            try:
-                from app.services import alert_store
-                settle_events = []
-                for acc_id in paper_trading.list_account_ids(repo.store.data_dir):
-                    settle_events.extend(paper_trading.day_fill_events(
-                        repo.store.data_dir, today.isoformat(), account_id=acc_id))
-                if settle_events:
-                    alert_store.append_many(repo.store.data_dir, settle_events)
-            except Exception as e:
-                logger.warning("模拟盘结算成交留痕失败: %s", e)
+        paper_summary = settle_paper(repo, today)
         emit("paper_settle", 94, "模拟盘结算完成")
     except Exception as e:
         logger.warning("paper_settle failed (soft): %s", e)
@@ -1061,6 +1129,117 @@ def _push_risk_alert(data_dir) -> None:
         logger.info("risk alert after pipeline: %d 条", len(events))
     except Exception as e:  # noqa: BLE001 — 提示失败绝不影响管道结果
         logger.warning("risk alert failed (soft): %s", e)
+
+
+def settle_paper(
+    repo: KlineRepository, today, *, max_catchup_days: int = 10,
+    recompute_days: int = 3,
+) -> dict:
+    """模拟盘结算 (顺延单撮合 + 除权 + 定版净值), 自愈式补跑漏掉的交易日。
+
+    为什么要有这个函数 (v0.3.59):
+
+        原先这段逻辑内联在 run_now 的 Step 2.8 —— 排在日K同步之后。2026-11-12/13
+        数据源 fuyao 配额耗尽 (`FuyaoError: HTTP 429`), 管道第 1 步就抛错,
+        Step 2.8 根本没执行到 → 09:20 至今 21 个账户的净值全停在 11-11,
+        涨停排队的 next_open 单也永远 pending (11-11 之后没人再调 settle_day)。
+        结算只依赖**本地已有 parquet**, 不该被联网拉数失败连累, 所以抽成独立函数,
+        既能被管道调用, 也能被独立的兜底任务/失败重试直接调用。
+
+    自愈: 逐个账户看 nav 最后一行日期, 把 `last < day <= today` 的**所有**已有
+    enriched 交易日按顺序补结 (上限 max_catchup_days), 单次跑掉多天积压。
+    settle_day 本身幂等 (订单状态与 corp_action 台账守卫), 重复调用安全。
+    """
+    from app.services import regime_builder
+    from app.strategy import paper as paper_trading
+
+    data_dir = repo.store.data_dir
+    totals: dict = {
+        "filled": 0, "expired": 0, "corp_actions": 0, "nav": None,
+        "accounts": [], "days": [], "errors": [],
+    }
+    try:
+        trading_days = sorted(d for d in regime_builder.enriched_date_set(repo) if d <= today)
+    except Exception as e:  # noqa: BLE001 — 取分区失败就只结当日, 别把结算整条拖死
+        logger.warning("paper_settle: 读 enriched 分区失败, 仅结算 %s: %s", today, e)
+        trading_days = [today]
+    if not trading_days:
+        return totals
+
+    try:
+        account_ids = paper_trading.list_account_ids(data_dir)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("paper_settle: 列账户失败: %s", e)
+        return totals
+
+    for acc_id in account_ids:
+        # 每个账户的积压天数可能不同 (新建账户没有历史 nav), 逐账户算缺口
+        try:
+            navs = paper_trading.load_nav(data_dir, acc_id)
+        except Exception:  # noqa: BLE001
+            navs = []
+        last = max((str(n.get("date") or "") for n in navs), default="")
+        if last:
+            todo = [d for d in trading_days if d.isoformat() > last]
+        else:
+            # 从未结算过 (新账户): 只结最新一个交易日, 不追历史
+            todo = trading_days[-1:]
+        todo = todo[-max_catchup_days:]
+        for day in todo:
+            try:
+                s = paper_trading.settle_day(data_dir, day.isoformat(), account_id=acc_id)
+            except Exception as e:  # noqa: BLE001 — 单账户单日失败不影响其它
+                logger.warning("paper_settle %s %s 失败: %s", acc_id, day, e)
+                totals["errors"].append(f"{acc_id}@{day}: {e}")
+                continue
+            totals["filled"] += s.get("filled", 0)
+            totals["expired"] += s.get("expired", 0)
+            totals["corp_actions"] += s.get("corp_actions", 0)
+            if s.get("nav") is not None:
+                totals["nav"] = s["nav"]
+            key = day.isoformat()
+            if key not in totals["days"]:
+                totals["days"].append(key)
+        # v0.3.61: 结算完再顺带重算最近 N 个交易日的净值行。老版本的 daily_nav
+        # 用「当前持仓/现金」定版, 补历史日期会写错 (2026-11-17 实测 21 个账户
+        # 有 13 个的 11-16 行偏差 120~9648 元), 而 todo 只补缺失日期, 写错的
+        # 历史行永远没人纠正。这里只覆盖写 nav 行, 不撮合、不改持仓、不动现金,
+        # 幂等且无副作用 —— 所以放在 todo 为空时也要跑 (绝大多数账户都是这种情况)。
+        if recompute_days > 0:
+            recent = [d.isoformat() for d in trading_days[-recompute_days:]]
+            try:
+                fixed = paper_trading.recompute_nav_days(data_dir, recent, account_id=acc_id)
+                if fixed.get("changed"):
+                    totals["nav_fixed"] = int(totals.get("nav_fixed") or 0) + fixed["changed"]
+            except Exception as e:  # noqa: BLE001 — 纠错失败不影响正常结算
+                logger.warning("paper_settle %s 重算净值失败: %s", acc_id, e)
+        if not todo and not recompute_days:
+            continue
+        totals["accounts"].append({
+            "account": acc_id,
+            "days": [d.isoformat() for d in todo],
+        })
+
+    if totals["filled"] or totals["corp_actions"] or len(totals["days"]) > 1:
+        logger.info("paper_settle: %s", {
+            k: totals[k] for k in ("filled", "expired", "corp_actions", "days")
+        })
+    # 结算成交留痕 (V3): next_open/close 单的成交发生在盘后管道内, 盘中钩子
+    # 覆盖不到; 管道无 SSE 广播器, 这里补 alert_store 留痕进监控中心即可见。
+    if totals["filled"]:
+        try:
+            from app.services import alert_store
+
+            events: list[dict] = []
+            for day_s in totals["days"]:
+                for acc_id in account_ids:
+                    events.extend(paper_trading.day_fill_events(
+                        data_dir, day_s, account_id=acc_id))
+            if events:
+                alert_store.append_many(data_dir, events)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("模拟盘结算成交留痕失败: %s", e)
+    return totals
 
 
 def _run_tracked(fn, job_label: str) -> bool:
@@ -1371,9 +1550,18 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     # 盘前: 同步 instruments（时间由偏好决定）
     def _instruments_task(on_progress=None):
         emit = on_progress or _noop
-        emit("sync_instruments", 0, "同步个股维表…")
-        result = run_instruments_sync(repo)
-        emit("done", 100, f"个股维表同步完成,{result.get('instruments_rows', 0)} 只标的")
+        # v0.3.64: 只算不拉模式下这里也不许联网 —— 它是唯一不走 run_now 的拉取入口,
+        # 漏掉的话「本实例不碰外部数据源」就不成立。
+        pull = not preferences.get_pipeline_pull_only_local()
+        if not pull:
+            emit("sync_instruments", 0, "只算不拉模式: 跳过维表拉取, 沿用共享同步提供的维表")
+        else:
+            emit("sync_instruments", 0, "同步个股维表…")
+        result = run_instruments_sync(repo, pull=pull)
+        if pull:
+            emit("done", 100, f"个股维表同步完成,{result.get('instruments_rows', 0)} 只标的")
+        else:
+            emit("done", 100, "只算不拉模式: 已重建维表内存视图, 未发起外部拉取")
         return result
 
     scheduler.add_job(
@@ -1403,6 +1591,16 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                     result = run_now(repo, capset_live, on_progress=on_progress)
             else:
                 result = run_now(repo, capset_live, on_progress=on_progress)
+        except Exception:
+            # 管道在 Step 2.8 之前就挂了 (2026-11-12/13 fuyao HTTP 429 就是这种情况)
+            # → 结算根本没跑到, 21 个账户净值停摆 3 天。这里独立补一次: 结算只读
+            # 本地 parquet, 不依赖本次联网是否成功。补跑失败只记日志, 原始异常继续上抛。
+            try:
+                logger.warning("pipeline 失败, 单独补跑模拟盘结算")
+                settle_paper(repo, cn_today())
+            except Exception as e:  # noqa: BLE001
+                logger.warning("兜底模拟盘结算失败: %s", e)
+            raise
         finally:
             # 即便有阶段软失败(run_now 末尾抛 PipelineStageError), 已落盘的日K/enriched
             # 仍需刷进内存缓存, 否则 live_agg 基准列停留在旧交易日。放 finally 保证部分

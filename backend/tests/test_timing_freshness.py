@@ -179,13 +179,79 @@ def test_data_refresh_window_covers_auction_to_close():
 
 
 def test_market_context_loop_polls_faster_inside_window():
-    """后台补算的复查间隔: 窗口内 3 分钟, 窗口外 30 分钟。"""
+    """后台补算的复查间隔: 开盘初期 1 分钟, 盘中 3 分钟, 窗口外 30 分钟。
+
+    v0.3.54: 09:30-09:50 加密到 1 分钟 —— 情绪周期要等当天
+    `kline_daily_enriched` 落盘 (实测 09:34) 才能算, 这段时间是「等数据」,
+    越密越早把卡片刷成今天 (用户: 「把情绪周期尽可能早点更新」)。
+    """
     from app.market_time import data_refresh_interval_seconds
 
-    # 竞价结束到收盘定型之间 → 3 分钟
-    assert data_refresh_interval_seconds(_cn(2026, 11, 9, 9, 30)) == 180
+    # 开盘初期 (09:30-09:50) → 1 分钟
+    assert data_refresh_interval_seconds(_cn(2026, 11, 9, 9, 30)) == 60
+    assert data_refresh_interval_seconds(_cn(2026, 11, 9, 9, 50)) == 60
+    # 其余盘中 → 3 分钟
+    assert data_refresh_interval_seconds(_cn(2026, 11, 9, 9, 51)) == 180
     assert data_refresh_interval_seconds(_cn(2026, 11, 9, 14, 0)) == 180
     # 收盘之后 / 开盘之前 / 周末 → 30 分钟
     assert data_refresh_interval_seconds(_cn(2026, 11, 9, 15, 30)) == 1800
     assert data_refresh_interval_seconds(_cn(2026, 11, 9, 9, 0)) == 1800
     assert data_refresh_interval_seconds(_cn(2026, 11, 7, 10, 0)) == 1800
+
+
+# ── 4. 睡眠不得跨过竞价开始 (v0.3.54 真 bug) ──────────────
+def test_next_refresh_never_sleeps_past_auction_start():
+    """09:09 那一轮判「窗口外」不能再睡满 30 分钟。
+
+    用户 m32932: 「现在9.25竞价已经结束了没怎么情绪周期和大盘择时还是昨天的」。
+    真因: 09:09 跑完 slept 1800s → 09:39 才醒, 09:25 打开时情绪周期还是昨天
+    (择时因为 API 侧惰性自愈看着是新的, 两张卡并不同步)。
+    """
+    from app.market_time import seconds_until_next_refresh
+
+    sleep = seconds_until_next_refresh(_cn(2026, 11, 9, 9, 9))
+    # 距 09:15 只剩 360 秒 → 必须睡到这里就醒, 不能是 1800
+    assert sleep <= 361, sleep
+    assert sleep >= 60
+    # 醒来时刻必须落在窗口内或正好窗口开始
+    wake = _cn(2026, 11, 9, 9, 9) + timedelta(seconds=sleep)
+    from app.market_time import in_data_refresh_window
+
+    assert in_data_refresh_window(wake) is True, wake
+
+
+def test_next_refresh_uses_fast_interval_inside_window():
+    """窗口内照旧 3 分钟, 不受「距窗口开始」压制。"""
+    from app.market_time import seconds_until_next_refresh
+
+    assert seconds_until_next_refresh(_cn(2026, 11, 9, 10, 0)) == 180
+    assert seconds_until_next_refresh(_cn(2026, 11, 9, 14, 30)) == 180
+
+
+def test_next_refresh_after_close_waits_for_next_trading_day():
+    """收盘后从 15:06 睡到次日 09:15 之前, 而不是睡满 30 分钟后反复空转。"""
+    from app.market_time import seconds_until_next_refresh
+
+    sleep = seconds_until_next_refresh(_cn(2026, 11, 9, 15, 6))
+    wake = _cn(2026, 11, 9, 15, 6) + timedelta(seconds=sleep)
+    # 次日 09:15 之前 (留 1 秒余量) 醒来即可, 不能跨过它
+    limit = _cn(2026, 11, 10, 9, 15, 1)
+    assert wake <= limit, wake
+    assert sleep >= 60
+
+
+def test_next_refresh_skips_weekend_to_monday():
+    """周五收盘后睡到周一 09:15 之前 (周末不交易)。"""
+    from app.market_time import seconds_until_next_refresh
+
+    sleep = seconds_until_next_refresh(_cn(2026, 11, 6, 15, 30))  # 周五
+    wake = _cn(2026, 11, 6, 15, 30) + timedelta(seconds=sleep)
+    limit = _cn(2026, 11, 9, 9, 15, 1)  # 周一 09:15
+    assert wake <= limit, wake
+
+
+def test_next_refresh_minimum_floor():
+    """极端情况 (距窗口开始 < 60 秒) 也不返回 0 —— 避免忙等烧 CPU。"""
+    from app.market_time import seconds_until_next_refresh
+
+    assert seconds_until_next_refresh(_cn(2026, 11, 9, 9, 14, 30)) >= 60

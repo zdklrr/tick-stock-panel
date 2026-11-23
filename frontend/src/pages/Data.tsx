@@ -269,15 +269,21 @@ export function Data() {
   const hasMinuteCap = usableOr('minute', !!tfCaps?.['kline.minute.batch'])
   const indexAuto = prefs.data?.pipeline_pull_index ?? true
   const etfAuto = prefs.data?.pipeline_pull_etf ?? false
+  // v0.3.64: 只算不拉模式下管道不拉任何外部数据, 上面三个开关都被后端落成 false,
+  // 但本地分区仍在(由共享同步提供), 所以这里的展示与扫描范围要按"数据存在"而不是"会不会拉"来算。
+  const pullOnlyLocal = prefs.data?.pipeline_pull_only_local ?? false
   // 管道步骤 + 各步能力路由 (路由徽标数据源 = 能力矩阵, 单一权威; 指标为本地计算无路由)
-  const pipelineSteps: { label: string; cap?: RouteCapId }[] = [
-    { label: '日K', cap: 'daily' },
-    ...(hasAdjCap ? [{ label: '复权', cap: 'adj_factor' as const }] : []),
-    { label: '指标' },
-    ...(indexAuto ? [{ label: '指数', cap: 'daily' as const }] : []),
-    ...(etfAuto ? [{ label: 'ETF', cap: 'daily' as const }] : []),
-    ...((hasMinuteCap && minuteAuto) ? [{ label: '分钟K', cap: 'minute' as const }] : []),
-  ]
+  // v0.3.64: 只算不拉模式下不发起任何外部拉取, 真正在跑的是后面的本地计算, 直接如实展示。
+  const pipelineSteps: { label: string; cap?: RouteCapId }[] = pullOnlyLocal
+    ? [{ label: '指标' }, { label: '情绪周期' }, { label: '模拟盘结算' }]
+    : [
+        { label: '日K', cap: 'daily' },
+        ...(hasAdjCap ? [{ label: '复权', cap: 'adj_factor' as const }] : []),
+        { label: '指标' },
+        ...(indexAuto ? [{ label: '指数', cap: 'daily' as const }] : []),
+        ...(etfAuto ? [{ label: 'ETF', cap: 'daily' as const }] : []),
+        ...((hasMinuteCap && minuteAuto) ? [{ label: '分钟K', cap: 'minute' as const }] : []),
+      ]
 
   // 数据画像卡片显隐(由页面设置弹窗控制,存 localStorage)
   const [cardVisibleTick, setCardVisibleTick] = useState(0)
@@ -839,7 +845,15 @@ export function Data() {
                 </AnimatePresence>
                 <div className="flex items-center justify-between text-[11px]">
                   <div className="flex items-center gap-1">
-                    <span className="text-muted">盘后 · 全量管道</span>
+                    <span className="text-muted">{pullOnlyLocal ? '盘后 · 仅本地计算' : '盘后 · 全量管道'}</span>
+                    {pullOnlyLocal && (
+                      <span
+                        className="rounded border border-warning/40 bg-warning/[0.06] px-1 text-[9px] text-warning"
+                        title="已开启「只算不拉」: 本实例不发起任何外部拉取, 只用本地分区跑指标/情绪周期/模拟盘结算"
+                      >
+                        只算不拉
+                      </span>
+                    )}
                     <span className="text-muted/50">·</span>
                     <span className="font-mono text-secondary">
                       {`${String(pipelineSched.hour).padStart(2, '0')}:${String(pipelineSched.minute).padStart(2, '0')}`}
@@ -1053,9 +1067,11 @@ export function Data() {
             <DataIntegrityPanel hasCap={hasDailyBatchCap} isRunning={!!activeJobId}
               job={job.data}
               defaultAssets={[
-                ...(prefs.data?.pipeline_pull_a_share !== false ? ['stock' as const] : []),
-                ...(prefs.data?.pipeline_pull_etf ? ['etf' as const] : []),
-                ...(prefs.data?.pipeline_pull_index !== false ? ['index' as const] : []),
+                // v0.3.64: 只算不拉模式下三个 pull 开关都被落成 false, 但本地分区仍在,
+                // 而且"手动指定起点修正数据"会绕过只算不拉真正去拉, 所以这里要全选。
+                ...(pullOnlyLocal || prefs.data?.pipeline_pull_a_share !== false ? ['stock' as const] : []),
+                ...(pullOnlyLocal || prefs.data?.pipeline_pull_etf ? ['etf' as const] : []),
+                ...(pullOnlyLocal || prefs.data?.pipeline_pull_index !== false ? ['index' as const] : []),
               ]}
               onStart={id => { setActiveJobId(id); qc.invalidateQueries({ queryKey: QK.pipelineJobs }) }} />
             <details className="mt-5 border-t border-border pt-4">

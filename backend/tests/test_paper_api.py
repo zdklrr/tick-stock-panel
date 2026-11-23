@@ -348,3 +348,88 @@ def test_plans_list_without_name_map_keeps_code_only(client: TestClient):
     body = client.get("/api/paper/plans").json()
     plan = next(p for p in body["plans"] if p["symbol"] == "300473.SZ")
     assert plan["name"] is None
+
+
+def _seed_regime(data_dir, rows) -> None:
+    """写一条 regime_history (date,state,score) —— 供 0.3.55 计划仓位重算用。"""
+    import polars as pl
+
+    out = data_dir / "regime_history"
+    out.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "date": [r[0] for r in rows],
+            "state": [r[1] for r in rows],
+            "score": [float(r[2]) for r in rows],
+        },
+        schema={"date": pl.Date, "state": pl.String, "score": pl.Float64},
+    ).write_parquet(out / "part.parquet")
+
+
+def test_plans_list_exposes_pos_pct_today(client: TestClient):
+    """v0.3.55: /plans 用今天的情绪周期重算计划仓位 (纯展示, 不改原 pos_pct)。"""
+    from datetime import date
+
+    from app.strategy import paper as paper_mod
+    from app.strategy import paper_plans, trade_plan
+
+    assert client.post("/api/paper/account", json={"initial_cash": 1000000}).status_code == 200
+    data_dir = client.app.state.repo.store.data_dir
+    default_id = paper_mod.list_accounts(data_dir)[0]["id"]
+    _seed_regime(data_dir, [(date(2026, 11, 13), "weak", 20.0)])
+
+    paper_plans.create_plan(
+        data_dir,
+        {
+            "symbol": "300007.SZ",
+            "entry_low": 38.0,
+            "entry_high": 40.0,
+            "stop": 36.0,
+            "stop_pct": 5.0,
+            "pos_pct": 40.0,          # 建仓时冻结的旧值
+            "qty_planned": 1000,
+        },
+        default_id,
+    )
+
+    plan = next(p for p in client.get("/api/paper/plans").json()["plans"]
+                if p["symbol"] == "300007.SZ")
+    # create_plan 会按 entry_ref(39)/stop(36) 重算 stop_pct=7.69, 所以这里用落盘的
+    # stop_pct 现算期望值: 1.0/7.69*100 = 13.0 → 夹 [2,20] = 13.0 → weak 系数 0.3 → 3.9
+    assert plan["stop_pct"] == pytest.approx(7.69, abs=0.02)
+    assert plan["pos_pct_today"] == pytest.approx(3.9)
+    assert plan["pos_pct"] == pytest.approx(40.0)   # 冻结值原样保留
+    assert plan["qty_planned"] == 1000              # 不改买卖数量
+
+
+def test_plans_list_pos_pct_today_survives_plan_without_state(client: TestClient):
+    """没有任何 regime 数据时 → pos_pct_today 按中性系数算, 接口不报错。
+
+    (stop_pct 缺失的那种老计划由 create_plan 按 entry_ref/stop 重算, 端到端
+     走不到 None 分支 —— None 分支在 test_trade_plan 的纯函数测试里覆盖。)
+    """
+    from app.strategy import paper as paper_mod
+    from app.strategy import paper_plans
+
+    assert client.post("/api/paper/account", json={"initial_cash": 1000000}).status_code == 200
+    data_dir = client.app.state.repo.store.data_dir
+    default_id = paper_mod.list_accounts(data_dir)[0]["id"]
+    paper_plans.create_plan(
+        data_dir,
+        {"symbol": "300473.SZ", "entry_low": 45.0, "entry_high": 47.0,
+         "stop": 43.0, "qty_planned": 500},
+        default_id,
+    )
+
+    plan = next(p for p in client.get("/api/paper/plans").json()["plans"]
+                if p["symbol"] == "300473.SZ")
+    assert "pos_pct_today" in plan
+    assert plan["pos_pct_today"] is not None      # 无 regime → 中性系数, 仍给数
+    assert trade_plan_importable()
+
+
+def trade_plan_importable() -> bool:
+    """占位: 确认 trade_plan 模块能被 API 侧正常导入 (无循环依赖)。"""
+    from app.strategy import trade_plan
+
+    return callable(getattr(trade_plan, "plan_pos_today", None))

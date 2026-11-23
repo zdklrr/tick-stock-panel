@@ -38,6 +38,13 @@ def _market_session(monkeypatch):
     now = datetime.combine(DAY, time(10, 0), tzinfo=CN_TZ)
     monkeypatch.setattr(paper, "cn_now", lambda: now)
     monkeypatch.setattr(paper, "cn_today", lambda: now.date())
+    # v0.3.54: 本文件专测「只数/股数缩放」, 把「情绪周期是否已是今天」钉成就绪,
+    # 避免新闸门 (require_fresh_state) 改变这里的股数断言。闸门另见
+    # test_paper_state_freshness.py。
+    monkeypatch.setattr(
+        "app.strategy.trade_plan.state_freshness",
+        lambda *a, **k: {"ready": True, "date": None, "today": None, "reason": None},
+    )
 
 
 def _rule(**over) -> dict:

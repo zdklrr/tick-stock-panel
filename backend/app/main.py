@@ -294,7 +294,7 @@ async def _application_lifespan(app: FastAPI):
         def _market_context_loop() -> None:
             import time as _time
 
-            from app.market_time import data_refresh_interval_seconds
+            from app.market_time import seconds_until_next_refresh
 
             _time.sleep(45.0)  # 让 enriched 预热先完成
             while True:
@@ -303,9 +303,12 @@ async def _application_lifespan(app: FastAPI):
                 except Exception as e:  # noqa: BLE001 — 补算永不影响可用性
                     logger.warning("market context catchup failed (soft): %s", e)
                 # v0.3.45: 竞价结束 (09:25) 到收盘 (15:05) 之间当日日K/情绪周期
-                # 还在变, 用户随时会打开页面看 → 这段时间 3 分钟复查一次;
-                # 窗口外 30 分钟一次即可 (数据一天才定型一次)。
-                _time.sleep(float(data_refresh_interval_seconds()))
+                # 还在变, 用户随时会打开页面看 → 这段时间 3 分钟复查一次。
+                # v0.3.54: 窗口外不能直接睡 30 分钟 —— 09:09 那一轮判「窗口外」
+                # 会一路睡到 09:39, 用户 09:25 打开看到的还是昨天的情绪周期。
+                # 改由 seconds_until_next_refresh 把「距 09:15 窗口开始」也纳入,
+                # 保证睡得再久也不会跨过竞价开始那一刻。
+                _time.sleep(float(seconds_until_next_refresh()))
 
         _context_thread = threading.Thread(
             target=_market_context_loop, name="market-context-catchup", daemon=True

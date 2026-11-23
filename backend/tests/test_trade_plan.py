@@ -193,6 +193,44 @@ def test_build_plan_regime_scales_position_only():
     assert strong["rr"] == weak["rr"] == pytest.approx(1.5)
 
 
+def test_plan_pos_today_recomputes_with_todays_state():
+    """v0.3.55: 计划仓位按今天的情绪周期重算 (纯展示, 不改买卖)。"""
+    plan = {"stop_pct": 5.0, "pos_pct": 40.0}
+    cfg = {"risk_budget_pct": 1.0, "max_pos_pct": 20.0, "min_pos_pct": 2.0}
+    # 1.0/5.0*100 = 20 → 恰好夹到 20 → weak(0.3) → 6.0
+    weak = trade_plan.plan_pos_today(plan, "weak", cfg)
+    assert weak["pos_pct"] == pytest.approx(6.0)
+    assert weak["raw_pct"] == pytest.approx(20.0)
+    assert weak["exposure"] == pytest.approx(0.3)
+    assert weak["state"] == "weak"
+    strong = trade_plan.plan_pos_today(plan, "strong", cfg)
+    assert strong["pos_pct"] == pytest.approx(24.0)
+    assert strong["exposure"] == pytest.approx(1.2)
+    # 原计划里冻结的 40% 不参与计算, 只是对照
+    assert weak["pos_pct"] != plan["pos_pct"]
+
+
+def test_plan_pos_today_missing_stop_pct_returns_none():
+    """老计划没存 stop_pct → 不猜, 返回 None。"""
+    assert trade_plan.plan_pos_today({"pos_pct": 20.0}, "strong")["pos_pct"] is None
+    assert trade_plan.plan_pos_today({"stop_pct": 0}, "strong")["pos_pct"] is None
+    assert trade_plan.plan_pos_today({}, "strong")["pos_pct"] is None
+
+
+def test_plan_pos_today_clamps_to_max_and_flags_capped():
+    plan = {"stop_pct": 1.0}  # 1/1*100 = 100% → 远超 max_pos_pct
+    out = trade_plan.plan_pos_today(plan, "strong", {"max_pos_pct": 20.0})
+    assert out["raw_pct"] == pytest.approx(100.0)
+    assert out["capped"] is True
+    assert out["pos_pct"] == pytest.approx(24.0)  # 20 * 1.2
+
+
+def test_plan_pos_today_without_state_is_neutral():
+    out = trade_plan.plan_pos_today({"stop_pct": 2.0}, None)
+    assert out["exposure"] == pytest.approx(1.0)
+    assert out["pos_pct"] == pytest.approx(20.0)
+
+
 def test_build_plan_returns_none_on_bad_input():
     assert trade_plan.build_plan(symbol="", price=10.0, equity=1e6) is None
     assert trade_plan.build_plan(symbol="A", price=0, equity=1e6) is None

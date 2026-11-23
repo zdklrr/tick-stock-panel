@@ -20,6 +20,7 @@ import {
   type PaperPlanTiming,
   type PaperRegimeState,
   type PaperPlanLabels,
+  type PaperStateFreshness,
 } from '@/lib/api'
 
 /** 计划列表键: status 进键 → 不同筛选各自缓存, 不互相覆盖 */
@@ -40,6 +41,8 @@ export interface PlanConfigBundle {
   holdings?: PaperPlanHoldings
   /** 大盘择时口径 (后端算好, 只读本地) */
   timing?: PaperPlanTiming
+  /** 情绪周期是否已是今天 (v0.3.54): false 时买入会等到当天数据补算完 */
+  state_freshness?: PaperStateFreshness
 }
 
 /** labels 缺失时的兜底空表: 只影响「参数」弹窗里的映射表展示, 不影响撮合 */
@@ -83,6 +86,7 @@ export const planApi = {
       // (情绪周期倍率) 冒充「大盘择时系数」, 界面上就会显示「大盘 ×1」而真实是 ×0.35。
       holdings: data.holdings ?? undefined,
       timing: data.timing ?? undefined,
+      state_freshness: data.state_freshness ?? undefined,
       labels: {
         state_labels: data.labels?.state_labels ?? emptyLabels.state_labels,
         exposure: data.labels?.exposure ?? emptyLabels.exposure,
@@ -119,6 +123,8 @@ export const planApi = {
       plans: data?.plans ?? [],
       skipped: data?.skipped ?? [],
       state: data?.state ?? null,
+      // v0.3.54: 情绪周期是不是今天的 —— 不是今天时计划已建但先不买, 需要提示用户
+      state_freshness: data?.state_freshness,
       entry_mode: data?.entry_mode,
       source: data?.source,
     }

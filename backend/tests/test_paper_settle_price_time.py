@@ -99,22 +99,45 @@ def test_etf_market_order_intraday_waits_for_next_open(data_dir, monkeypatch):
     assert paper.get_order(data_dir, order["id"])["fill_price"] == pytest.approx(paper.apply_slippage(10.5, "buy", 5.0))
 
 
-def test_limit_queue_intraday_waits_for_next_open(data_dir, monkeypatch):
-    """盘中触及涨停转排队 (10:00): 当日开盘价 10.2 在排队之前已打印, 当日结算不得成交。"""
+def test_limit_queue_intraday_waits_then_expires_same_day(data_dir, monkeypatch):
+    """盘中触及涨停 (10:00) 只挂起, 不转 next_open 跨日 —— v0.3.66 语义变更。
+
+    用户要求「昨天选出来的板没买到就该作废, 今天重新选股再买」, 所以「隔日按次日
+    开盘价成交」这条老路径已经不存在; 全天封死时由收盘结算当日作废 (下一个用例锁定)。
+    """
     _freeze(monkeypatch, DAY, time(10, 0))
     paper.create_account(data_dir, 1_000_000, queue_limit_orders=True)
     order, err = paper.create_order(data_dir, SYM, "buy", qty=100, ref_price=10.5)
     assert err is None
-    assert paper.evaluate_intraday(data_dir, {SYM: 11.0}) == []  # 涨停 11.0 → 排队
+    assert paper.evaluate_intraday(data_dir, {SYM: 11.0}) == []  # 涨停 11.0 → 挂起等收盘
     queued = paper.get_order(data_dir, order["id"])
-    assert queued["status"] == "pending" and queued["order_type"] == "next_open" and queued["postponed"] == 1
+    assert queued["status"] == "pending"
+    assert queued["order_type"] == "market", "不再转 next_open 跨日"
+    assert "当日作废" in queued["reason"]
+    assert queued["postponed"] == 0, "涨跌停不再计入顺延计数"
 
-    assert paper.settle_day(data_dir, DAY.isoformat())["filled"] == 0
+
+def test_limit_sealed_expires_on_settle_day(data_dir, monkeypatch):
+    """一字涨停全天封死 → settle_day 当日就作废 (v0.3.66), 次日不再成交。"""
+    _freeze(monkeypatch, DAY, time(10, 0))
+    paper.create_account(data_dir, 1_000_000, queue_limit_orders=True)
+    order, err = paper.create_order(data_dir, SYM, "buy", qty=100, ref_price=10.5)
+    assert err is None
+    assert paper.evaluate_intraday(data_dir, {SYM: 11.0}) == []
+
+    # 覆盖当日 bar 成一字涨停: 开=高=低=收=11.0
+    repo = KlineRepository(DataStore(data_dir))
+    repo.append_daily(_frame(SYM, [(DAY, 11.0, 11.0)]))
+
+    summary = paper.settle_day(data_dir, DAY.isoformat())
+    assert summary["filled"] == 0 and summary["expired"] == 1
     got = paper.get_order(data_dir, order["id"])
-    assert got["status"] == "pending" and got["postponed"] == 1
+    assert got["status"] == "expired"
+    assert paper.LIMIT_EXPIRE_NOTE in got["reason"]
 
-    assert paper.settle_day(data_dir, NEXT.isoformat())["filled"] == 1
-    assert paper.get_order(data_dir, order["id"])["fill_price"] == pytest.approx(paper.apply_slippage(10.5, "buy", 5.0))
+    # 次日即便开盘没涨停, 也不会再用昨天的单成交 (已作废)
+    assert paper.settle_day(data_dir, NEXT.isoformat())["filled"] == 0
+    assert paper.get_order(data_dir, order["id"])["status"] == "expired"
 
 
 def test_auto_rule_intraday_order_waits_for_next_open(data_dir, monkeypatch):

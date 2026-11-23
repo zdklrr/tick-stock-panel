@@ -662,6 +662,7 @@ def get_preferences() -> dict:
         "pipeline_pull_a_share": preferences.get_pipeline_pull_a_share(),
         "pipeline_pull_etf": preferences.get_pipeline_pull_etf(),
         "pipeline_pull_index": preferences.get_pipeline_pull_index(),
+        "pipeline_pull_only_local": preferences.get_pipeline_pull_only_local(),
         "pipeline_regime_enabled": preferences.get_pipeline_regime_enabled(),
         "regime_batch_days": preferences.get_regime_batch_days(),
         "regime_warmup_days": preferences.get_regime_warmup_days(),
@@ -1366,6 +1367,22 @@ def update_pipeline_pull_types(req: PipelinePullTypesIn) -> dict:
     from app.services import preferences
     cfg = req.model_dump(exclude_none=True)
     return preferences.set_pipeline_pull_types(cfg)
+
+
+class PipelinePullOnlyLocalIn(BaseModel):
+    """盘后管道「只算不拉」上位开关 (运行态隔离)。"""
+    pipeline_pull_only_local: bool
+
+
+@router.put("/preferences/pipeline-pull-only-local")
+def update_pipeline_pull_only_local(req: PipelinePullOnlyLocalIn) -> dict:
+    """打开/关闭「只算不拉」模式。
+
+    打开时会把 A股/ETF/指数 三个拉取开关一并落成 False, 保证界面勾选状态
+    与实际行为一致 (否则会看到「已勾选」却完全不拉)。
+    """
+    from app.services import preferences
+    return preferences.set_pipeline_pull_only_local(req.pipeline_pull_only_local)
 
 
 class PipelineRegimeEnabledIn(BaseModel):

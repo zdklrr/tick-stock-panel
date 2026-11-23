@@ -58,7 +58,23 @@ DEFAULT_CFG: dict[str, float | int | bool | str] = {
     "max_total_exposure_pct": 100.0,  # 总仓位上限% (100=不额外收紧)
     "regime_scale_enabled": True,  # 仓位是否随大盘情绪缩放
     "regime_stop_tighten_enabled": True,  # 止损是否随大盘情绪收紧
+    # v0.3.54: 情绪周期还没算出「今天」之前, 不许买入 (宁可晚几分钟也不拿昨天的
+    # 情绪定今天的仓位)。只挡买入; 卖出永远不受影响 (铁律)。
+    "require_fresh_state": True,
     "default_entry_mode": DEFAULT_ENTRY_MODE,  # 策略→计划默认执行方式 (zone/next_open/market)
+    # ── v0.3.56: 保护利润 / 超限减仓 (用户 m33934 的两条诉求) ──────────
+    # ① 当前仓位超过「今日上限」时, 主动减仓回到上限 (用户: 行情不好容易冲高回落,
+    #    只提示不减仓会亏很大)。这是对 v0.3.48「上限只挡买入」的补充:
+    #    仍然不因为择时系数直接砸盘, 而是在「已经超限」这个客观事实成立时才动手。
+    "trim_over_cap_enabled": True,   # 超额自动减仓总开关
+    "trim_to_cap_ratio": 100.0,      # 减到上限的百分之多少 (100=刚好贴住上限)
+    # ② 冲高回落保护: 当日最高价回落到一定幅度就锁定盈利, 防止「盈利变亏损」。
+    #    只对「当天曾经有过足够浮盈」的持仓生效 (没涨过就不管, 否则等于无脑止损)。
+    "trail_from_high_enabled": True,     # 冲高回落保护总开关
+    "trail_from_high_pct": 2.0,          # 从当日最高价回落多少%就卖
+    "trail_min_profit_pct": 2.0,         # 当日最高价相对成本至少浮盈多少%才算「冲高过」
+    "trail_from_high_ratio": 50.0,       # 触发时卖掉持仓的百分之多少 (50=先卖一半锁利润)
+    "trail_regime_adjust": True,         # 阈值是否随大盘情绪收紧/放松 (弱市更早落袋)
 }
 
 #: 动态仓位系数的合法区间 (adj = plan_adjust × radar_adjust, 夹在这里)
@@ -101,9 +117,20 @@ _CFG_RANGES: dict[str, tuple[float, float]] = {
     "min_holdings": (1, 200),
     "top_n": (1, 200),
     "max_total_exposure_pct": (5.0, 100.0),
+    "trim_to_cap_ratio": (10.0, 100.0),
+    "trail_from_high_pct": (0.3, 15.0),
+    "trail_min_profit_pct": (0.3, 30.0),
+    "trail_from_high_ratio": (10.0, 100.0),
 }
 
-_BOOL_KEYS = ("regime_scale_enabled", "regime_stop_tighten_enabled")
+_BOOL_KEYS = (
+    "regime_scale_enabled",
+    "regime_stop_tighten_enabled",
+    "require_fresh_state",
+    "trim_over_cap_enabled",
+    "trail_from_high_enabled",
+    "trail_regime_adjust",
+)
 #: 取整的参数 (其余按 float 存)
 _INT_KEYS = ("max_hold_days", "max_symbols", "min_holdings", "top_n")
 #: 字符串枚举参数
@@ -235,6 +262,130 @@ def latest_state(data_dir: Path) -> dict | None:
         "label": STATE_LABELS.get(key),
         "score": round(score, 2) if score is not None else None,
     }
+
+
+def state_freshness(state, today=None) -> dict:
+    """情绪周期是否已经是「今天这一轮」的 → {ready, date, today, reason}。
+
+    用户诉求 (v0.3.54): 「如果在的时候买入卖出股票, 情绪周期这个因素不是昨天的
+    吗, 会影响准确度的」→ 宁可晚几分钟买, 也不要用昨天的情绪周期定今天的仓位。
+
+    口径:
+      - 有当天的 regime 行 → ready=True (盘中算出来的是未定型估算, 但已是当天口径);
+      - 只有前一天的 → ready=False, 给中文 reason (前端与计划 last_error 直接用);
+      - **完全没有 regime 数据 (state 为 None) → ready=True**: 说明这台机器没开
+        「情绪周期」管道, 不能因为缺表就把所有买入永久堵死 (与 latest_state 的
+        「缺表按无择时」降级口径一致)。
+    """
+    if state is None:
+        return {"ready": True, "date": None, "today": None, "reason": None}
+    if today is None:
+        from app.market_time import cn_today
+
+        today = cn_today()
+    want = today.isoformat() if hasattr(today, "isoformat") else str(today)
+    raw = state.get("date") if isinstance(state, dict) else None
+    got = str(raw) if raw else None
+    if got == want:
+        return {"ready": True, "date": got, "today": want, "reason": None}
+    label = None
+    if isinstance(state, dict):
+        label = state.get("label") or state.get("state")
+    tail = f" ({label})" if label else ""
+    reason = (
+        f"情绪周期还是 {got or '未知日期'}{tail} 的, 还没算出 {want} 这一轮; "
+        f"为避免用昨天的情绪定今天的仓位, 先不买入 (每天开盘后约 09:35 更新)"
+    )
+    return {"ready": False, "date": got, "today": want, "reason": reason}
+
+
+def plan_pos_today(plan: dict, state=None, cfg: dict | None = None) -> dict:
+    """按**今天**的情绪周期重算这只计划「若今天建仓该占多少仓位」。
+
+    为什么需要它 (v0.3.55, 用户 m33408): 计划里的 `pos_pct` 是建仓那天算出来就
+    **冻结**的数字, 之后无论大盘怎么变都不动; 而「今日上限」是每次刷新重算的。
+    两者放一起比, 用户看到「计划仓位 53% 但今日上限只有 16.5%」会以为系统算错。
+    这里用同一个公式换个情绪系数重算一遍, 纯展示、**不落盘、不改买卖数量**。
+
+    公式与 `build_plan` 的第 ⑤ 步完全一致:
+        raw = risk_budget_pct / stop_pct * 100  → 夹 [min_pos_pct, max_pos_pct]
+        pos = raw * exposure_multiplier(今天的 state)
+
+    返回 {pos_pct, stop_pct, raw_pct, capped, exposure, state, label};
+    缺 stop_pct (老计划没存) 时 pos_pct 为 None —— 不猜。
+    """
+    cfgd = merge_cfg(cfg)
+    out = {
+        "pos_pct": None, "stop_pct": None, "raw_pct": None,
+        "capped": False, "exposure": None, "state": None, "label": None,
+    }
+    stop_pct = _pos(plan.get("stop_pct")) if isinstance(plan, dict) else None
+    if stop_pct is None:
+        return out
+    if stop_pct <= 0:
+        return out
+    key = state_key(state)
+    exposure = exposure_multiplier(state, cfgd)
+    raw = float(cfgd["risk_budget_pct"]) / stop_pct * 100.0
+    capped = raw > float(cfgd["max_pos_pct"])
+    clamped = min(max(raw, float(cfgd["min_pos_pct"])), float(cfgd["max_pos_pct"]))
+    out.update({
+        "pos_pct": round(clamped * exposure, 2),
+        "stop_pct": round(stop_pct, 2),
+        "raw_pct": round(raw, 2),
+        "capped": capped,
+        "exposure": round(exposure, 2),
+        "state": key,
+        "label": state_label(state),
+    })
+    return out
+
+
+def trail_from_high_threshold(state=None, cfg: dict | None = None) -> dict:
+    """冲高回落保护的阈值 (按今天的大盘情绪收紧/放松) → dict。
+
+    用户 m33934 原话: 「我还想要防止冲高回落，把当日的盈利弄没了，我想要持仓的
+    股票从当天的高点回落一定的百分比的时候，就可以锁定盈利」。
+
+    口径 (用户选的是「紧」档 + 跟随情绪):
+      - `trigger_pct`: 从**当日最高价**回落这么多 % 就卖;
+      - `min_profit_pct`: 当日最高价相对成本至少浮盈这么多 %, 才算「真的冲高过」。
+        没有这一条就等于给所有持仓装了一个无脑止损 —— 从没涨过的票也会被卖出,
+        与「锁定盈利」的目的相反。
+
+    大盘情绪越弱, 两个阈值都按 `STOP_TIGHTEN_K` 等比收紧 (weak 时是 60%):
+    弱市里 2% → 1.2%, 也就是更早落袋, 少赚一点但避免冲高回落变成亏损。
+
+    返回 {enabled, trigger_pct, min_profit_pct, tighten_k, state, label}。
+    """
+    cfgd = merge_cfg(cfg)
+    key = state_key(state)
+    k = 1.0
+    if bool(cfgd.get("trail_regime_adjust", True)):
+        k = float(STOP_TIGHTEN_K.get(key or "", 1.0))
+    base_trigger = float(cfgd["trail_from_high_pct"])
+    base_profit = float(cfgd["trail_min_profit_pct"])
+    return {
+        "enabled": bool(cfgd.get("trail_from_high_enabled", True)),
+        "trigger_pct": round(max(base_trigger * k, 0.3), 2),
+        "min_profit_pct": round(max(base_profit * k, 0.3), 2),
+        "tighten_k": round(k, 2),
+        "state": key,
+        "label": state_label(state),
+    }
+
+
+def trim_target_pct(cap_pct: float, cfg: dict | None = None) -> float:
+    """超额减仓的目标仓位%: 把仓位压到「今日上限 × trim_to_cap_ratio%」。
+
+    用户 m33934 选了「卖到刚好不超上限」(ratio=100): 当前 34.6%、上限 10.5%
+    时卖到约 10.5% 就停, 不再继续砍。
+    """
+    cfgd = merge_cfg(cfg)
+    if cap_pct is None or cap_pct <= 0:
+        return 0.0
+    ratio = float(cfgd.get("trim_to_cap_ratio", 100.0)) / 100.0
+    return round(float(cap_pct) * max(ratio, 0.0), 2)
 
 
 def trend_exposure(data_dir: Path) -> dict:

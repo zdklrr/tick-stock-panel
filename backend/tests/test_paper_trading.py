@@ -392,9 +392,13 @@ def test_overview_daily_valuation_gives_pnl_outside_session(tmp_path, monkeypatc
     monkeypatch.setattr(paper, "cn_today", lambda: day)
     _cap_account(tmp_path, 100_000.0)
     _write_daily(tmp_path, [(day - timedelta(days=2), 10.0, 10.0), (day - timedelta(days=1), 10.0, 10.5)])
+    # 隔夜建仓: 这批用例验证的是「老仓对昨收算今日盈亏」, 当天买的票基准是买入价
+    # (v0.3.62 修), 所以买入必须落在昨天, 否则量到的是另一套口径。
+    monkeypatch.setattr(paper, "cn_today", lambda: day - timedelta(days=1))
     _, err = paper.create_order(tmp_path, SYM, "buy", qty=1000, ref_price=10.0)
     assert err is None
     paper.evaluate_intraday(tmp_path, {SYM: 10.0})
+    monkeypatch.setattr(paper, "cn_today", lambda: day)
 
     # 成本价口径 (内部调用方默认): 浮盈为 0, 保证计划/结算股数不变
     cost = paper.overview(tmp_path)
@@ -430,9 +434,12 @@ def test_overview_live_price_still_gives_row_day_pnl(tmp_path, monkeypatch):
         tmp_path,
         [(day - timedelta(days=3), 10.0, 10.0), (day - timedelta(days=1), 10.0, 10.5)],
     )
+    # 隔夜建仓 (同上一例): 老仓才用昨收当今日盈亏基准
+    monkeypatch.setattr(paper, "cn_today", lambda: day - timedelta(days=1))
     _, err = paper.create_order(tmp_path, SYM, "buy", qty=1000, ref_price=10.0)
     assert err is None
     paper.evaluate_intraday(tmp_path, {SYM: 10.0})
+    monkeypatch.setattr(paper, "cn_today", lambda: day)
 
     live = paper.overview(tmp_path, {SYM: 11.0})
     assert live["estimating"] is True
@@ -454,9 +461,12 @@ def test_overview_live_prev_close_skips_intraday_bar(tmp_path, monkeypatch):
         tmp_path,
         [(day - timedelta(days=1), 10.0, 10.5), (day, 10.5, 10.8)],
     )
+    # 隔夜建仓: 今天的 bar 只是干扰项, 持仓必须是昨天建的才走昨收口径
+    monkeypatch.setattr(paper, "cn_today", lambda: day - timedelta(days=1))
     _, err = paper.create_order(tmp_path, SYM, "buy", qty=1000, ref_price=10.0)
     assert err is None
     paper.evaluate_intraday(tmp_path, {SYM: 10.0})
+    monkeypatch.setattr(paper, "cn_today", lambda: day)
 
     live = paper.overview(tmp_path, {SYM: 11.0})
     row = live["holdings"][0]
@@ -492,6 +502,62 @@ def test_overview_day_pnl_from_prev_nav(tmp_path, monkeypatch):
     ov = paper.overview(tmp_path, valuation="daily")
     assert ov["day_pnl"] == pytest.approx(0.0)
     assert ov["day_pnl_pct"] == pytest.approx(0.0)
+
+
+def test_overview_today_buy_day_pnl_uses_cost_basis(tmp_path, monkeypatch):
+    """当天买入的持仓, 今日盈亏基准是**买入价**而不是昨收。
+
+    真实现场 (用户 m37565, 2026-11-17, NAS 923「游资·龙头首阴低吸」):
+      600892.SH 大晟文化 今天 5.6728 买入 10500 股, 现价 5.49, 昨收 6.10。
+      旧逻辑 10500*(5.49-6.10) = -6,405.00 (-10.00%) —— 用户当场质疑
+      「今天买的怎么可能亏十个点」; 真实亏损只有 -1,925.36 (-3.23%)。
+    盘前那段 6.10 → 5.6728 的跌幅发生在建仓之前, 不该记进今天的盈亏。
+    """
+    day = date(2026, 9, 24)
+    monkeypatch.setattr(paper, "cn_today", lambda: day)
+    _cap_account(tmp_path, 1_000_000.0)
+    _write_daily(tmp_path, [(day - timedelta(days=1), 6.10, 6.10)])
+    _, err = paper.create_order(tmp_path, SYM, "buy", qty=10_500, ref_price=5.6728)
+    assert err is None
+    paper.evaluate_intraday(tmp_path, {SYM: 5.6728})
+
+    live = paper.overview(tmp_path, {SYM: 5.49})
+    row = live["holdings"][0]
+    # 昨收仍然如实给出 (前端要显示), 但它不是今日盈亏的基准
+    assert row["prev_close"] == pytest.approx(6.10)
+    cost_unit = row["avg_cost"]
+    assert row["day_pnl"] == pytest.approx(10_500 * (5.49 - cost_unit), abs=0.5)
+    # 与「持仓总盈亏」同口径: 当天建仓的票, 今日盈亏 == 总盈亏
+    assert row["day_pnl"] == pytest.approx(row["pnl"], abs=0.5)
+    # 绝不能是 -6,405 那种把昨收当基准的数
+    assert row["day_pnl"] > -3_000
+
+
+def test_overview_mixed_old_and_today_lots_split_basis(tmp_path, monkeypatch):
+    """同标的既有老仓又有今天加仓: 老仓对昨收、新仓对买入价, 分段算。"""
+    day = date(2026, 9, 24)
+    yesterday = day - timedelta(days=1)
+    monkeypatch.setattr(paper, "cn_today", lambda: yesterday)
+    _cap_account(tmp_path, 1_000_000.0)
+    _write_daily(tmp_path, [(yesterday, 10.0, 10.0), (day, 10.6, 11.0)])
+    _, err = paper.create_order(tmp_path, SYM, "buy", qty=1000, ref_price=10.0)
+    assert err is None
+    paper.evaluate_intraday(tmp_path, {SYM: 10.0})
+
+    # 第二天再加 1000 股 @10.5 (涨停 11.0 以内, 能成交)
+    monkeypatch.setattr(paper, "cn_today", lambda: day)
+    _, err = paper.create_order(tmp_path, SYM, "buy", qty=1000, ref_price=10.5)
+    assert err is None
+    paper.evaluate_intraday(tmp_path, {SYM: 10.5})
+
+    live = paper.overview(tmp_path, {SYM: 11.0})
+    row = live["holdings"][0]
+    assert row["qty"] == 2000
+    # 老仓 1000 股: 昨收 10.0 → 11.0, 贡献 1,000
+    # 新仓 1000 股: 今天买入价 ≈10.5 → 11.0, 贡献 500
+    assert row["day_pnl"] == pytest.approx(1_500.0, abs=20.0)
+    # 若错用纯昨收口径, 会是 2000*(11-10) = 2,000
+    assert row["day_pnl"] < 1_900
 
 
 def test_order_and_fill_and_position_carry_name(tmp_path, monkeypatch):
@@ -672,55 +738,59 @@ def test_limit_queue_default_on_and_explicit_off(tmp_path, monkeypatch):
     assert paper.get_account(tmp_path, "acc_off")["queue_limit_orders"] is False
 
 
-def test_limit_queue_retries_next_open_then_expires(tmp_path, monkeypatch):
-    """排队开启: 涨停买不进 → 转 next_open 次日重试, 连续涨停计顺延, 超限过期。"""
+def test_limit_sealed_all_day_expires_same_day(tmp_path, monkeypatch):
+    """v0.3.66 新语义: 一字板全天封死 → 当日结算就作废, 不再跨日顺延。
+
+    用户理由: 「昨天选出来的反包板, 昨天没买到就该作废, 今天重新选出来继续买;
+    隔天再追已经失去意义」。
+    """
     day = date(2026, 9, 24)
     monkeypatch.setattr(paper, "cn_today", lambda: day)
-    # 盘中 10:00 下单并排队: 当日开盘价在排队前已打印, 当日结算不成交, 从次日开盘起重试
     monkeypatch.setattr(paper, "cn_now", lambda: datetime.combine(day, time(10, 0), tzinfo=CN_TZ))
     paper.create_account(tmp_path, 1_000_000, queue_limit_orders=True)
     _write_daily(tmp_path, [(day - timedelta(days=1), 10.0, 10.0)])
     order, _ = paper.create_order(tmp_path, SYM, "buy", qty=100, ref_price=10.0)
 
-    # day1 盘中触及涨停 11.0 → 不再过期, 转 next_open 排队
+    # 盘中触及涨停 11.0: 还不知道今天会不会开板, 先挂着 (不置 expired)
     assert paper.evaluate_intraday(tmp_path, {SYM: 11.0}) == []
     got = paper.get_order(tmp_path, order["id"])
-    assert got["status"] == "pending" and got["order_type"] == "next_open"
-    assert got["postponed"] == 1 and "排队" in got["reason"]
+    assert got["status"] == "pending"
+    assert "当日作废" in got["reason"]
+    assert got["postponed"] == 0, "涨跌停不再计入顺延计数"
 
-    # day2..day4 开盘连续一字涨停 (open == 涨停价) → 顺延到 3, 第 4 次超限过期
-    _write_daily(tmp_path, [
-        (day, 12.10, 12.10),              # day1 收盘 (排队当日, 结算跳过)
-        (day + timedelta(days=1), 13.31, 13.31),   # vs 12.10 涨停 13.31
-        (day + timedelta(days=2), 14.64, 14.64),   # vs 13.31 涨停 14.64
-        (day + timedelta(days=3), 16.10, 16.10),   # vs 14.64 涨停 16.10 → 第 4 次
-    ])
-    for i in range(4):
-        paper.settle_day(tmp_path, (day + timedelta(days=i)).isoformat())
+    # 当日一字板: 开=高=低=收=涨停价 11.0 → 全天没开过板 → 当日作废
+    _write_daily(tmp_path, [(day, 11.0, 11.0)])
+    summary = paper.settle_day(tmp_path, day.isoformat())
+    assert summary["filled"] == 0 and summary["expired"] == 1
     got = paper.get_order(tmp_path, order["id"])
-    assert got["status"] == "expired" and "排队" in got["reason"]
-    assert got["postponed"] == paper.MAX_POSTPONE_DAYS
+    assert got["status"] == "expired"
+    assert paper.LIMIT_EXPIRE_NOTE in got["reason"]
+    assert got["postponed"] == 0
 
 
-def test_limit_queue_fills_when_open_below_limit(tmp_path, monkeypatch):
-    """排队开启后次日开盘回落 → 按 next_open 正常成交。"""
+def test_limit_board_opened_fills_at_limit_price(tmp_path, monkeypatch):
+    """当日开过板 (最低价 < 涨停价) → 按涨停价成交, 模拟「排涨停板」。
+
+    构造: 昨日收 10.0 → 今日涨停价 11.0; 今日开盘就顶在 11.0, 但盘中砸到 10.9
+    (low < 11.0 = 开过板), 收盘 10.9。挂在涨停价的买单排得上队, 成交价是 11.0。
+    """
     day = date(2026, 9, 24)
     monkeypatch.setattr(paper, "cn_today", lambda: day)
     monkeypatch.setattr(paper, "cn_now", lambda: datetime.combine(day, time(10, 0), tzinfo=CN_TZ))
     paper.create_account(tmp_path, 1_000_000, queue_limit_orders=True)
-    _write_daily(tmp_path, [
-        (day - timedelta(days=1), 10.0, 10.0),
-        (day, 10.6, 11.0),                        # 排队当日 (盘中触及涨停 11.0)
-        (day + timedelta(days=1), 10.5, 10.9),    # 次日开盘 10.5 未涨停
-    ])
-    order, _ = paper.create_order(tmp_path, SYM, "buy", qty=100, ref_price=10.0)
-    assert paper.evaluate_intraday(tmp_path, {SYM: 11.0}) == []  # 涨停排队
-    assert paper.get_order(tmp_path, order["id"])["status"] == "pending"
-    assert paper.settle_day(tmp_path, day.isoformat())["filled"] == 0  # 当日开盘价在排队前已打印
+    _write_daily(tmp_path, [(day - timedelta(days=1), 10.0, 10.0)])
+    order, _ = paper.create_order(tmp_path, SYM, "buy", qty=100, order_type="next_open", ref_price=10.0)
+    assert order["order_type"] == "next_open"
+
+    # 次日开 11.0 (= 涨停)、盘中最低 10.9 (开过板)、收 10.9
+    _write_daily(tmp_path, [(day + timedelta(days=1), 11.0, 10.9)])
     summary = paper.settle_day(tmp_path, (day + timedelta(days=1)).isoformat())
     assert summary["filled"] == 1
     got = paper.get_order(tmp_path, order["id"])
-    assert got["status"] == "filled" and got["fill_price"] == pytest.approx(paper.apply_slippage(10.5, "buy", 5.0))
+    assert got["status"] == "filled"
+    assert got["fill_price"] == pytest.approx(11.0), "排板成交价就是涨停价, 不叠滑点"
+    assert "开过板" in got["reason"]
+    assert got["board_filled"] is True
 
 
 # ── 多账户 (V2) ─────────────────────────────────────────

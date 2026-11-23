@@ -143,7 +143,13 @@ def _matches(rule: dict, ev: dict) -> bool:
 
 
 def _in_cooldown(data_dir: Path, rule: dict, symbol: str, cooldown_days: int, account_id: str) -> bool:
-    """同规则同 symbol 最近一次自动下单是否仍在冷却期 (按日历日, 含当日)。"""
+    """同规则同 symbol 最近一次自动下单是否仍在冷却期 (按日历日, 含当日)。
+
+    v0.3.66: 因「涨跌停全天封死」而当日作废的单**不计入冷却**。用户的诉求是
+    「昨天没买到的板今天重新选出来还能买」, 若把这类废单也算成一次下单, 就会
+    被 5 天冷却挡住、第二天再次选中同一只票也买不了 (与「隔日作废、重新选股」
+    的初衷直接冲突)。真正成交过 / 手动撤单的单仍然照旧计入冷却。
+    """
     if cooldown_days <= 0:
         return False
     prefix = f"auto:{rule['id']}"
@@ -151,6 +157,8 @@ def _in_cooldown(data_dir: Path, rule: dict, symbol: str, cooldown_days: int, ac
     for order in paper.load_orders(data_dir, account_id):
         if order.get("source") != prefix or order.get("symbol") != symbol:
             continue
+        if order.get("status") == "expired" and paper.LIMIT_EXPIRE_NOTE in str(order.get("reason") or ""):
+            continue  # 涨跌停当日作废, 不算「下过单」
         try:
             created = _date.fromisoformat(order["created_at"][:10])
         except (KeyError, ValueError):
@@ -418,6 +426,23 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                     logger.info("paper auto %s: %s 金额不足以一手 (价 %s)", rule["name"], symbol, price)
                     continue
                 if side == "buy":
+                    # v0.3.54: 情绪周期还没算出「今天」→ 先不开新仓。
+                    # 用户原话: 「情绪周期这个因素不是昨天的吗, 会影响准确度的」。
+                    # 只挡买入; 卖出分支在下面对应的 else 里, 完全不经过这段。
+                    try:
+                        from app.strategy import paper_plans as _pp
+
+                        _cfg = _pp.load_cfg(data_dir, account_id)
+                        if _cfg.get("require_fresh_state", True):
+                            fresh = _tp.state_freshness(_tp.latest_state(data_dir))
+                            if not fresh.get("ready"):
+                                logger.info(
+                                    "paper auto %s: %s 跳过买入 — %s",
+                                    rule["name"], symbol, fresh.get("reason"),
+                                )
+                                continue
+                    except Exception as e:  # noqa: BLE001 — 取数失败按不阻断放行
+                        logger.warning("paper auto 情绪周期新鲜度检查失败 (放行): %s", e)
                     # 买前看「买完后 市值/总资产」是否会超今日上限; 超了这一笔
                     # 直接跳过 (不缩量、不改规则、留日志), 已有持仓一股不卖。
                     try:
@@ -449,6 +474,9 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                     source=f"auto:{rule['id']}",
                     # 事件自带名称就随订单落盘 (维表残缺时持仓仍能显示中文名)
                     name=str(ev.get("name") or "").strip() or None,
+                    # v0.3.60: 自动跟单的「为什么买/卖」也要落盘 (用户 m36301),
+                    # 否则事后只剩一个 arule id, 规则删了重建就查不到来源。
+                    detail=_auto_detail(rule, ev, symbol, side, qty, float(price)),
                 )
                 if err:
                     logger.info("paper auto %s: %s 下单被拒: %s", rule["name"], symbol, err)
@@ -482,6 +510,36 @@ _TRIGGER_LABEL = {
     "pool_exit": "策略移出股票池",
 }
 _MATCH_KIND_LABEL = {"strategy": "跟策略", "rule": "跟监控规则"}
+
+
+def _auto_detail(rule: dict, ev: dict, symbol: str, side: str, qty: int, price: float) -> dict:
+    """自动跟单的决策依据快照 (v0.3.60, 用户 m36301)。
+
+    与 `_trigger_label` / `format_auto_order_message` 同源口径, 但落成结构化
+    字段而不是一句话: 事后既能在界面上显示「谁触发的」, 也能按 rule_name 检索。
+    """
+    rule_name = str(rule.get("name") or "")
+    kind = str(rule.get("match_kind") or "")
+    event_type = str(ev.get("type") or "")
+    return {
+        "kind": "auto_buy" if side == "buy" else "auto_sell",
+        "rule_id": rule.get("id"),
+        "rule_name": rule_name,
+        "match_kind": kind,
+        "match_kind_label": _MATCH_KIND_LABEL.get(kind, ""),
+        "match_id": str(rule.get("match_id") or ""),
+        "event_type": event_type,
+        "event_label": _trigger_label(event_type),
+        "reason": f"{rule_name or '自动跟单'} 触发{_trigger_label(event_type)}",
+        "px": round(float(price), 4),
+        "qty": int(qty),
+        "symbol": symbol,
+        "side": side,
+        "order_type": rule.get("order_type"),
+        "size_mode": rule.get("size_mode"),
+        "size_value": rule.get("size_value"),
+    }
+
 
 
 def _trigger_label(event_type: str) -> str:

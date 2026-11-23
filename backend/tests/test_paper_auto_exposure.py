@@ -43,6 +43,12 @@ def _neutral_radar(monkeypatch):
     monkeypatch.setattr(
         paper_plans, "suggested_exposure_pct", lambda *a, **kw: 100.0
     )
+    # v0.3.54: 同理把「情绪周期是否已是今天」钉成就绪, 避免 require_fresh_state
+    # 闸门改变股数断言; 闸门本身另见 test_paper_state_freshness.py。
+    monkeypatch.setattr(
+        "app.strategy.trade_plan.state_freshness",
+        lambda *a, **k: {"ready": True, "date": None, "today": None, "reason": None},
+    )
     paper_plans.invalidate_radar_cache()
 
 

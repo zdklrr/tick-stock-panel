@@ -26,6 +26,8 @@ from app.strategy import config as _strategy_config
 from app.strategy.custom_signals import _OP_BUILDERS  # type: ignore  # 复用运算符构造器
 from app.strategy.custom_signals import signal_names as _custom_signal_names
 from app.strategy.intraday_signals import INTRADAY_SIGNAL_LABELS, uses_intraday_signals
+from app.strategy import monitor_signal_state as _signal_state_store
+from app.strategy.paper_watch import PAPER_WATCH_RULE_PREFIX as _PAPER_WATCH_PREFIX
 from app.strategy.monitor_rules import date_rule_in_window
 
 logger = logging.getLogger(__name__)
@@ -343,6 +345,11 @@ class MonitorRuleEngine:
         self._strategy_signal_seen: dict[tuple[str, str, str, str, str], str] = {}
         # 数据目录 (用于加载策略 overrides)
         self._data_dir = None
+        # 信号状态落盘节流 (v0.3.63): 状态在内存里频繁变更, 每轮都写盘过于浪费,
+        # 用「距上次落盘 >= N 秒」控制; 未落盘的部分最多丢 N 秒 —— 重启后只会
+        # 让那几秒内的信号重发一次, 而自动跟单还有 cooldown 兜着。
+        self._signal_state_saved_at: float = 0.0
+        self._signal_state_loaded = False
         # 历史窗口加载器: (target_date, lookback_days) → 多日 enriched DataFrame。
         # 用于声明 filter_history 的策略 (如反包), 实时监控时拼历史窗口 + 今日行情跑策略。
         # 为 None 时, filter_history 策略仍会被跳过 (保持旧行为, 不破坏无历史场景)。
@@ -371,8 +378,46 @@ class MonitorRuleEngine:
         self._strategy_engine = engine
 
     def set_data_dir(self, data_dir) -> None:
-        """注入数据目录, 用于加载策略的用户覆盖配置。"""
+        """注入数据目录, 用于加载策略的用户覆盖配置 + 信号状态落盘。"""
         self._data_dir = data_dir
+        self._restore_signal_state()
+
+    # ---- 策略信号状态持久化 (v0.3.63) -------------------------------------
+    # 为什么需要: _strategy_signal_state/_strategy_signal_seen 是「边沿触发」的
+    # 判重状态 —— 没见过才发事件。只存内存时, 进程重启即清空, 首轮又把当天命中
+    # 全量登记为「已见」, 于是同一交易日在两个实例上会得出不同的「新信号」集合,
+    # 表现为「同一个策略, 923 和 1923 买到的票不一样」。
+    _SIGNAL_STATE_SAVE_INTERVAL = 15.0
+
+    def _restore_signal_state(self) -> None:
+        """启动/注入 data_dir 时把上次的信号状态读回内存 (只做一次)。"""
+        if self._signal_state_loaded or self._data_dir is None:
+            return
+        self._signal_state_loaded = True
+        try:
+            state, seen = _signal_state_store.load(self._data_dir)
+        except Exception as e:  # noqa: BLE001 - 读状态失败绝不影响监控
+            logger.warning("恢复监控信号状态失败, 本次按空状态启动: %s", e)
+            return
+        if state:
+            self._strategy_signal_state.update(state)
+        if seen:
+            self._strategy_signal_seen.update(seen)
+
+    def _persist_signal_state(self, force: bool = False) -> None:
+        """把信号状态落盘 (节流)。任何异常都吞掉 —— 落盘不是监控的前置条件。"""
+        if self._data_dir is None:
+            return
+        now = time.time()
+        if not force and now - self._signal_state_saved_at < self._SIGNAL_STATE_SAVE_INTERVAL:
+            return
+        self._signal_state_saved_at = now
+        try:
+            _signal_state_store.save(
+                self._data_dir, self._strategy_signal_state, self._strategy_signal_seen
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("保存监控信号状态失败 (不影响本轮): %s", e)
 
     def _signal_label(self, field: str) -> str:
         """信号/字段 → 中文名: 信号列 (csg_/csgi_/signal_*) 查用户定义, 其余查 _SIGNAL_CN。
@@ -398,6 +443,8 @@ class MonitorRuleEngine:
         self._building_strategy_results = {}
         self._latest_strategy_result_ids.clear()
         self._active_matrix_snapshots.clear()
+        # 清空后立刻落盘: 否则重启会把清掉之前的状态又读回来, 与内存不一致。
+        self._persist_signal_state(force=True)
 
     def set_history_loader(self, fn) -> None:
         """注入历史窗口加载器, 用于声明 filter_history 的策略跑实时监控。
@@ -472,21 +519,31 @@ class MonitorRuleEngine:
         }
         self._rules = new_rules
         active_ids = set(new_rules) - changed_ids
+        # 模拟盘合成规则 (paper_watch 注入) 不落盘、不进 new_rules, 但它的事件判重
+        # 状态**必须跨 set_rules 保留** —— 否则启动时 set_data_dir 刚恢复的信号状态
+        # 会被这里一次全清 (2026-11-18 实测: monitor_signal_state.json 恒为空,
+        # 落盘等于没做, 两实例仍会重复发信号)。
+        keep_ids = set(active_ids)
+        keep_ids.update(
+            key[0]
+            for key in list(self._strategy_signal_state) + list(self._strategy_signal_seen)
+            if str(key[0]).startswith(_PAPER_WATCH_PREFIX)
+        )
         self._last_fire = {
-            key: value for key, value in list(self._last_fire.items()) if key[0] in active_ids
+            key: value for key, value in list(self._last_fire.items()) if key[0] in keep_ids
         }
         self._strategy_pools = {
-            key: value for key, value in list(self._strategy_pools.items()) if key[0] in active_ids
+            key: value for key, value in list(self._strategy_pools.items()) if key[0] in keep_ids
         }
         self._strategy_signal_state = {
             key: value
             for key, value in list(self._strategy_signal_state.items())
-            if key[0] in active_ids
+            if key[0] in keep_ids
         }
         self._strategy_signal_seen = {
             key: value
             for key, value in list(self._strategy_signal_seen.items())
-            if key[0] in active_ids
+            if key[0] in keep_ids
         }
         self._sector_condition_state = {
             key: value
@@ -524,6 +581,7 @@ class MonitorRuleEngine:
             k: v for k, v in self._sector_condition_state.items() if k[0] != rule_id
         }
         self._rules_version += 1
+        self._persist_signal_state(force=True)
 
     def clear(self) -> None:
         self._rules.clear()
@@ -533,6 +591,7 @@ class MonitorRuleEngine:
         self._strategy_signal_seen.clear()
         self._sector_condition_state.clear()
         self._rules_version += 1
+        self._persist_signal_state(force=True)
 
     @property
     def rules(self) -> dict[str, dict]:
@@ -1478,6 +1537,9 @@ class MonitorRuleEngine:
         if previous is None:
             for symbol in current:
                 self._strategy_signal_seen[(*state_key, symbol)] = date_key
+            # 首轮基线也要落盘: 否则每次重启都会把当天全部命中重新登记一遍,
+            # 且「重启前后两条进程看到的已见集合不同」正是两个实例选股分叉的根源。
+            self._persist_signal_state()
             return set()
 
         previous_date, previous_symbols = previous
@@ -1489,6 +1551,9 @@ class MonitorRuleEngine:
         }
         for symbol in fresh:
             self._strategy_signal_seen[(*state_key, symbol)] = date_key
+        # 状态变了就落盘 (内部节流), 让重启后不再把当天已发的信号重发一遍。
+        if fresh or previous is None or previous_date != date_key:
+            self._persist_signal_state()
         return fresh
 
     @staticmethod

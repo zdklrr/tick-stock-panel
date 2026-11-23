@@ -1,6 +1,817 @@
 # TSP 面板 — NAS 部署说明
 
-> 部署时间：2026-11-11 · 版本 **v0.3.48**（NAS 两实例）；本机 exe 已到 **v0.3.51**（实盘功能只在本机，NAS 不升级）
+## v0.3.78：跟单记录显示持仓变化
+
+与客户端同版本。跟单记录表新增「持仓变化」列，直接显示
+「清仓 `17,200→0`」「减仓 `40,300→29,000`」「加仓 `10,000→46,600`」
+「建仓 `0→116,500`」，不用再自己算剩余股数。
+
+后端每条计划单新增 `qty_held`（下单前持仓）与 `qty_after`（成交后剩余），
+老记录缺这两个字段时显示「—」。
+
+其余行为与 0.3.77 完全一致（增量跟单 / 绝不误清仓 / NAS 无桌面时用贴 cookie）。
+
+### 只算不拉模式不变
+
+1923 仍是 `pipeline_pull_only_local = true`，本次更新未触碰该配置。
+
+### 升级
+
+```bash
+# 923
+cd /volume1/docker/TSP && docker compose up -d --build
+# 1923
+cd /volume1/docker/TSP1923 && docker compose up -d --build
+```
+
+升级后 `/health` 应显示 `version: 0.3.78`；其它容器不受影响。
+
+## v0.3.77：组合换股能真正跟上了
+
+与客户端同版本。NAS 上真实的组合换股（一天多次调仓）现在能被完整跟上，
+且**绝不会把组合里还在持有的票误清仓**。
+
+### 本次修的三件事
+
+1. **T+1 可卖数量**：原来读物化文件里的 `available_qty`（跨日不刷新），
+   导致换股时一张卖单都不生成；改成按持仓批次 `lots` 现算。
+2. **同一批先卖后买**：买入预检现在吃进卖单回款预估（`cash_extra`），
+   不再因为「卖单还 pending、现金没回笼」整批被拒。
+3. **增量跟单**：从最新一笔沿 `prev_bebalancing_id` 回溯，把当天所有
+   **未跟随**的调仓逐笔跟上，每笔都记指纹。
+
+### 只算不拉模式不变
+
+1923 仍是 `pipeline_pull_only_local = true`，本次更新未触碰该配置。
+验收脚本已确认（`verify_0377_all.py` 的 `1923_only_local` PASS）。
+
+### 登录
+
+NAS 没有桌面，登录窗口在这种环境里打不开 —— 页面上会直接提示
+「在 NAS 上没有桌面，用不了这个方式；请在本机登录后把下面的 cookie 贴过来」。
+在本机 exe 里登录一次（记住登录态），把 cookie 贴到 NAS 页面即可。
+
+### 升级
+
+```bash
+# 923
+cd /volume1/docker/TSP && docker compose up -d --build
+# 1923
+cd /volume1/docker/TSP1923 && docker compose up -d --build
+```
+
+升级后 `/health` 应显示 `version: 0.3.77`；其它容器不受影响。
+
+## v0.3.76：跟单取价兜底支持 ETF / 指数
+
+与客户端同版本：雪球跟单在取价时按 `stock → etf → 腾讯免费日K` 三级兜底，
+不再因为本地日线库缺某只 ETF（如 `511880.SH` 银华日利）就把整次跟单判成
+`error`。
+
+NAS 上因为 `kline_etf_daily` 与客户端一样稀疏，这个修复尤其重要 ——
+升级后两端 `/api/custom/xueqiu-follow/status` 的三个目标均为 `ok`。
+
+**部署**：
+
+```bash
+# 923
+cd /volume1/docker/TSP && docker compose up -d --build
+# 1923
+cd /volume1/docker/TSP1923 && docker compose up -d --build
+```
+
+验收：
+
+```bash
+curl -s http://<NAS_LAN_IP>:923/health | python -m json.tool | grep version
+# 期望 "version": "0.3.76"
+```
+
+## v0.3.75 说明（2026-11-20）｜修「读不到组合持仓」误报
+
+| 端 | 版本 | 镜像 / 安装包 |
+| --- | --- | --- |
+| 本机 exe | **0.3.75** | `TSP-Setup-0.3.75.exe`（150,277,826 B） |
+| NAS 923 | **0.3.75** | `tsp-nas:0.3.75` |
+| NAS 1923 | **0.3.75** | `tsp1923:0.3.75`（仍是「只算不拉」+ 管道 16:45） |
+
+### 一、问题与修法
+
+雪球组合**主动清仓**（最后一次调仓把持仓全部卖掉，`target_weight` 全为 0）时，`GET /api/custom/xueqiu-follow/status` 的该 target 报：
+
+```
+出错 | 读不到组合持仓 (调仓 243207234) …
+```
+
+原因：`sync_target()` 只判断 `holdings` 是否为空，不区分「组合清仓了」与「没拿到数据」。
+
+修法（`backend/app/custom/xueqiu_follow/routes.py`）：
+
+```python
+if not holdings and not (rebalance.get("trades") or []):
+    return record("error", "读不到组合持仓 (调仓 …)")
+```
+
+- `trades` 非空但 `target_weight` 全 0 → 视为清仓：照常执行（卖光即 0 笔）并记指纹；
+- `trades` 也空 → 仍报错、仍不记指纹、下次重试。
+
+### 二、部署与验收
+
+- 上传：`_deploy/upload_0375.py` → 两实例 `TOTAL FAILS: 0`，20 组 marker 全 `ok=True`，`remote version 0.3.75`，data 文件数不减（923 `2682`、1923 `2411`）。
+- 重建：`_deploy/rebuild_0375.py` → 923 `tsp-nas:0.3.75`、1923 `tsp1923:0.3.75`，其余 8 个容器保持 Up。
+- 验收：`_deploy/verify_0375_all.py`（版本 / NAS 源码 marker / 三端 target 状态 / 1923 只算不拉）。
+
+
+## v0.3.74 说明（2026-11-20）｜登录成功提示明确化 + NAS 关闭全局演练
+
+| 端 | 版本 | 镜像 / 安装包 |
+| --- | --- | --- |
+| 本机 exe | **0.3.74** | `TSP-Setup-0.3.74.exe` |
+| NAS 923 | **0.3.74** | `tsp-nas:0.3.74` |
+| NAS 1923 | **0.3.74** | `tsp1923:0.3.74`（仍是「只算不拉」+ 管道 16:45） |
+
+### 一、登录成功 / cookie 取回 的提示明确化
+
+`GET /api/custom/xueqiu-follow/login/status` 返回的 `login` 对象新增：
+
+| 字段 | 含义 |
+| --- | --- |
+| `step` | 0 未开始 / 1 已开窗口 / 2 等待登录 / 3 已取回 cookie / 4 校验通过 |
+| `step_text` | 当前步骤的中文说明 |
+| `cookie_len` / `cookie_keys` / `cookie_brief` | 取回 cookie 的字节数、包含的关键字段、摘要 |
+| `verified` / `verified_at` | 是否已用「必须登录」的接口复核通过、复核时刻 |
+| `saved` / `saved_len` / `saved_keys` | 配置里当前存着的 cookie 摘要（关掉弹窗再打开也能看到） |
+
+界面按 `step` 渲染四步进度；成功后给绿色结论框而不是灰小字。
+
+**NAS 上「打开登录窗口」必定失败**（容器无桌面），会返回 `state=failed` + 「没有找到 Edge / Chrome, 请手动贴 cookie」。这是预期行为，贴 cookie 的路子照旧。
+
+### 二、两台 NAS 的雪球跟单全局演练已关闭
+
+按 2026-11-20 的要求，923 与 1923 的 `dry_run` 都置为 `false`，三个跟随目标 `effective_dry_run=false`。当日验证各真实落 2 笔 `pending` 委托：
+
+```
+923 : 300467.SZ 迅游科技 buy 17200 @28.85  amount=496220.0  order_20261120124519_296f14
+      000530.SZ 冰山冷热 buy 40300 @12.00   amount=483600.0  order_20261120124519_837dec
+1923: 同两只标的同价 order_20261120124523_ace5a2 / order_20261120124523_aee2b7
+```
+
+注意：清指纹用的是一次性脚本（`_verify/_clear_applied.py`，容器内 `pop` 掉目标）。因为这两个调仓号在关演练之前已被「演练模式」记成已跟随，不清理就会一直回「无新调仓」。
+
+### 三、部署与验收
+
+- 上传：`_deploy/upload_0374.py` → 两实例 `TOTAL FAILS: 0`，20 组 marker 全 `ok=True`，`remote version 0.3.74`，data 文件数不减（923 `2682`、1923 `2393`）。
+- 重建：`_deploy/rebuild_0374.py` → 923 `tsp-nas:0.3.74`、1923 `tsp1923:0.3.74`，其余 8 个容器全部保持 Up。
+- 验收：`_deploy/verify_0374_all.py` → 30 项全 PASS（含 NAS 源码 marker：`routes.py` + `store.py` + `login_browser.py` 三段拼接核对）。
+
+
+## v0.3.73 说明（2026-11-20）｜跟单「真实下单」被全局演练挡住 + 浏览器登录
+
+| 端 | 版本 | 镜像 / 安装包 |
+| --- | --- | --- |
+| 本机 exe | **0.3.73** | `TSP-Setup-0.3.73.exe` |
+| NAS 923 | **0.3.73** | `tsp-nas:0.3.73` |
+| NAS 1923 | **0.3.73** | `tsp1923:0.3.73`（仍是「只算不拉」+ 管道 16:45） |
+
+### 一、模拟盘没买、记录仍写「演练未下单」= 全局演练总开关还开着
+
+判定式是 `target.dry_run OR config.dry_run`，全局总开关默认开着，单目标改成真实下单也会被压回演练。这一版不动判定式（它是安全总闸），改为把「实际会不会演练」显式返回给界面：
+
+- `GET /api/custom/xueqiu-follow/status` 的每个 target 多 `effective_dry_run` 与 `dry_reason`；
+- 界面：全局横幅红字 + 「关闭全局演练」按钮、卡片「演练中（全局开关）」徽标、卡片下原因行。
+
+**雪球跟单只写模拟盘，不碰实盘。**
+
+### 二、浏览器登录取 cookie（仅本机 exe 可用）
+
+`POST /api/custom/xueqiu-follow/login/open` → 起 Edge/Chrome（独立 profile）→ 用户自己密码/扫码登录 → 后端经 CDP `Network.getAllCookies` 取回 → 写进 `config.cookie`。相关路由：`GET /login/status`、`POST /login/cancel`。
+
+NAS 容器无桌面，该方式在 NAS 上会返回可读降级提示（`state=failed` + 「没有找到 Edge / Chrome, 请手动贴 cookie」），贴 cookie 的老路照旧可用。
+
+### 三、删了重建同一组合仍「无新调仓」：世代指纹
+
+target 新增 `created_at`（带随机后缀），指纹（`applied.json`）记录 `born`；`is_applied(born=)` 世代不符一律重评。删目标连带 `clear_applied`，另外升级时会一次性清理「orders==0 却记成已跟随」的坏指纹（写 `migrated_0369.json` 标记，只跑一次）。
+
+### 四、部署与验收
+
+- 上传：`_deploy/upload_0373.py` → 两实例 `TOTAL FAILS: 0`，20 组 marker 全 `ok=True`，`remote version 0.3.73`，data 目录文件数不减（923 `2682`、1923 `2384`）。
+- 重建：`_deploy/rebuild_0373.py` → 923 `tsp-nas:0.3.73`、1923 `tsp1923:0.3.73`，其余 8 个容器全部保持 Up。
+- 验收：`_deploy/verify_0373_all.py`。
+
+## v0.3.71 说明（2026-11-20）｜跟单「夜里跟一次却没单」的两层修复
+
+| 位置 | 版本 | 动作 |
+| --- | --- | --- |
+| 本机 exe | **0.3.71** | `TSP-Setup-0.3.71.exe` |
+| NAS 923 | **0.3.71** | `tsp-nas:0.3.71` |
+| NAS 1923 | **0.3.71** | `tsp1923:0.3.71`（仍是「只算不拉」+ 管道 16:45） |
+
+0.3.69 修完用户 m40929 两条后，用真实接口复现「删→重建→跟一次」时又抓出两个坑，
+都在同一个画面上（用户点「跟一次」看到「无需要调整的持仓; 部分标的未下单: xxx 无最新价」）。
+
+### 一、缺价兜底：本地没有当天 K 线就用雪球的成交价（0.3.70）
+
+`_fallback_price` 只读「今天」那一根日线；收盘后/夜里/周末/节假日都没有这一根 →
+返回 0 → 这笔标的不定价 → 算出 0 笔。而雪球调仓明细 `trades[*].price` 里带着
+组合主理人的实际成交价，拿它兜底最准。修在 `routes.sync_target()` 的 `plan_orders` 之前。
+
+### 二、0 笔有警告不再记指纹（0.3.70）
+
+「一笔都没下」分两种：本来不用调（记指纹，对的）；有标的因缺价/缺钱没下成
+（**绝不记指纹**，返回 error，下次还能再跟）。后者写错就把这次调仓永久关死，
+表现就是用户 m40929 第二条说的「跟单记录里什么都没有」。
+
+```python
+if not orders and warn:
+    return record("error", summary)
+```
+
+### 三、本地日线往前翻最近交易日（0.3.71）
+
+雪球调仓明细没给 `price` 的标的仍会缺价。实测本地 `kline_daily` 里 11-19 是齐的
+（5606 只 / 140 万行），只是今天还没落盘。`_fallback_price` 改为往前翻最多
+**12 个自然日**（`_FALLBACK_LOOKBACK_DAYS = 12`，覆盖周末 + 长假前半段），
+取最近一个收盘价给 `plan_orders` 定价。
+
+### 四、部署与验证
+
+- 源码 tar `tsp0371_`，923 data 卷 2622→2622 / 1923 2345→2347，**一个文件都没少**；
+  18 组 marker 全 `ok=True`。重建后两实例 `/health` = `0.3.71`。
+- 其它容器（zdkxuangu / thsquant / moviepilot / xuding / chromium / metacubexd /
+  mihomo / songloft）全部 `Up`，一个都没动。
+- 1923 的「只算不拉」未被覆盖（`pipeline_pull_only_local=true`，三个 pull 开关仍 false）。
+
+容器里核对修复是否真的进了镜像：
+```bash
+docker exec TickFlow_Stock_Panel grep -c _FALLBACK_LOOKBACK_DAYS \
+  /app/app/custom/xueqiu_follow/routes.py     # 期望 >= 1
+```
+
+### 五、已知行为（不是 bug）
+
+`last_message` 里仍可能出现「部分标的未下单: xxx 无最新价」—— 那只票在本地日线和
+雪球调仓明细里都没有价格，属于**数据本身缺失**。此时：
+
+- 其余标的照常下单；
+- 这只票**不会**被记成「已跟随」，下次有价了会自动补跟。
+
+这是有意为之：漏一只票可以补，记错指纹就永远补不上。
+
+
+## v0.3.69 说明（2026-11-20）｜雪球跟单两个 bug 修复
+
+| 位置 | 版本 | 动作 |
+| --- | --- | --- |
+| 本机 exe | **0.3.69** | `TSP-Setup-0.3.69.exe` |
+| NAS 923 | **0.3.69** | `tsp-nas:0.3.69` |
+| NAS 1923 | **0.3.69** | `tsp1923:0.3.69`（仍是「只算不拉」+ 管道 16:45） |
+
+用户 m40929 报的两个问题都是真 bug：
+
+### 一、持仓读不到 → 从调仓明细反推（bug 1）
+
+雪球对 `ZH3259672` / `ZH3498358` 把 `last_success_rebalancing` / `last_rebalancing` /
+`view_rebalancing` 全部返回 `null`，旧代码只认这三个字段 → 持仓恒空 → 0 笔订单 → 界面无名称。
+
+修法：`client.cube_detail()` 在持仓为空时改用
+`/cubes/rebalancing/show_origin.json?rb_id=` 的 `rebalancing_histories` 反推
+（只要 `target_weight > 0`），并在返回值里加 `holdings_source`（`show` 或 `rb:<id>`，仅展示用）。
+另外 `routes.name_map()` 用本地维表给 `stock_name` 为 null 的标的补中文名；
+`_enrich_last_orders()` 在 `/status` 返回前给历史 `last_orders` 补 `name` / `amount`
+（**只改返回值，不写盘**）。
+
+### 二、删了重建仍「无新调仓」（bug 2）
+
+指纹按 target id 记在 `applied.json`，target id 就是组合代码 → 删目标没删指纹 →
+重建同一组合被永久挡住。而且 `orders == 0` 的空跑也会记成「已跟随」，把闸门彻底关死。
+
+修法三处：
+
+1. `store.delete_target()` 连带 `store.clear_applied()` 清指纹；
+2. `routes.sync_target()` 持仓为空时**提前 return error**，绝不 `mark_applied`；
+3. 启动时一次性迁移 `store.migrate_zero_order_applied()` 清掉旧的 `orders == 0` 坏指纹
+   （写 `migrated_0369.json` 标记，只跑一次）。
+
+### 三、部署与验证
+
+- 源码 tar `tsp0369_`，923 data 卷 2619→2619 / 1923 2342→2342，**一个文件都没少**；
+  17 组 marker 全 `ok=True`。
+- 重建后两实例 `/health` = `0.3.69`；其它容器（zdkxuangu / thsquant / moviepilot / xuding /
+  chromium / metacubexd / mihomo / songloft）全部 `Up`，一个都没动。
+- 1923 的「只算不拉」未被覆盖（`pipeline_pull_only_local=true`）。
+
+页面上的验证办法（浏览器打开雪球跟单页）：
+```bash
+curl -s http://<NAS_LAN_IP>:923/api/custom/xueqiu-follow/status
+# 期望：
+#   targets[].last_orders[].name   有中文股票名（历史记录也会被补上）
+#   targets[].last_orders[].amount 有金额
+#   applied 里没有 last_summary.orders == 0 的条目
+```
+
+**说明**：`last_orders` 是「上一次跟单」的留档。老记录原本没有 name/amount 字段，
+现在接口返回时用本地维表补齐，所以**不用等下一次跟单，刷新页面就能看到股票名**。
+
+
+## v0.3.68 说明（2026-11-20）｜雪球跟单显示细化 + 本机配置同步到两实例
+
+| 位置 | 版本 | 动作 |
+| --- | --- | --- |
+| 本机 exe | **0.3.68** | `TSP-Setup-0.3.68.exe` |
+| NAS 923 | **0.3.68** | `tsp-nas:0.3.68` |
+| NAS 1923 | **0.3.68** | `tsp1923:0.3.68`（仍是「只算不拉」+ 管道 16:45） |
+
+### 一、跟单显示细化（代码改动）
+
+- `engine.plan_orders` 每单新增 `name`（雪球 `stock_name`，拿不到退回持仓名）与 `amount`（股数 × 参考价）。
+- `engine.apply_orders` 不再写死 `paper.create_order(name=None)` —— **这是「只有代码没名字」的根因**；
+  同时 `detail` 里加 `cube_symbol` / `user_name` / `symbol_name`。
+- `routes.sync_target` 的返回值补 `cube_name` / `user_name`，前端「跟一次」与跟单记录不用再反查 target。
+- 前端：目标卡片显示「组合名 + 代码 + 雪球用户 + 账户名（不再是 acc_xxx）」，
+  跟单明细表加股票名称/金额/千分位股数，跟单记录上方加「由 X (ZH...) / 雪球用户 Y 触发」抬头。
+
+### 二、本机 3 个账户 + 3 个组合跟随同步到两台 NAS
+
+本机 exe 上建的三个组合（三个各 100 万初始资金的独立模拟盘账户）已原样复制到 923 与 1923：
+
+| 组合 | 代码 | 雪球用户 | 模拟盘账户 |
+| --- | --- | --- | --- |
+| 果上随缘20cm | ZH3259672 | 炼气期四层 | `acc_mwnnlio8o` 炼气期四层果上随缘20cm |
+| 无问西东 | ZH3498358 | 炼气期四层 | `acc_mwnnkswfr` 炼气期四层无问西东 |
+| 龙归一 | ZH3636516 | 木反玄 | `acc_mwnbhtyrt` 木反玄 |
+
+同步的是 **8 个文件**：3 个 `paper/accounts/<id>/account.json`、3 个 `targets/<cube>.json`、
+`config.json`、`applied.json`。**账户 ID 在三台上完全一致**，所以三台的跟单记录能一一对照。
+
+用的是 `G:\TSP\_deploy\sync_xq_to_nas.py`（默认 dry-run，`--apply` 才写；写前把已存在文件备份成 `.bak-<时间戳>`）。
+复核结果：923 `accounts_total=28`、1923 `accounts_total=26`，两边都命中 3 个账户 + 3 个目标。
+
+**两点要记住**：
+
+1. 全局 `config.dry_run` 仍然是 `true`（演练模式），所以**同步过去也不会真下单**；
+   要真实下单需要在页面上把总开关的「演练模式」关掉，并且目标自己的 `dry_run` 也是关的。
+2. 1923 的「只算不拉」配置**没有被这次同步覆盖**（`pipeline_pull_only_local=true`、三个 pull 开关仍为 false）。
+   同步脚本只碰雪球跟单与模拟盘账户文件，不碰 `user_data/preferences.json`。
+
+### 三、部署实测
+
+- 源码 tar `tsp0368_`，923 data 卷 2617→2617 / 1923 2340→2340，**一个文件都没少**；17 组 marker 全 `ok=True`。
+- 重建后两实例 `/health` = `0.3.68`；其它 8 个容器（zdkxuangu / thsquant / moviepilot / xuding /
+  chromium / metacubexd / mihomo / songloft）全部 `Up`，一个都没动。
+
+验证方式（宿主 curl，无需登 NAS）：
+```bash
+curl -s http://<NAS_LAN_IP>:923/api/custom/xueqiu-follow/status
+# 期望：targets 里有 3 个 cube, 每个都带 "cube_name" 与 "user_name"
+```
+
+**历史记录说明**：`last_orders` 里已有的那几条是 0.3.67 及以前写的，**本来就没有 name/amount 字段**
+（功能是 0.3.68 才加的），所以看旧记录仍然只有代码 —— 新跟一次之后就会有。
+
+
+## v0.3.67 说明（2026-11-19）｜手机端开关归位 + 跟单只在交易时段轮询
+
+| 位置 | 版本 | 动作 |
+| --- | --- | --- |
+| 本机 exe | **0.3.67** | `TSP-Setup-0.3.67.exe`（150,242,230 B） |
+| NAS 923 | **0.3.67** | `tsp-nas:0.3.67` |
+| NAS 1923 | **0.3.67** | `tsp1923:0.3.67`（仍是「只算不拉」+ 管道 16:45） |
+
+三处改动：①雪球跟单页开关的白点不再跑出轨道（真 bug，根因是滑块 `absolute` 没写 `left`）；
+②跟单后台线程加「交易时段闸门」，非交易时段完全不请求雪球（含周末/节假日），手动「跟一次」不受限；
+③检查间隔默认 300 秒改 600 秒（10 分钟）。
+
+部署实测：源码 tar `md5=b2842a34ccdcced1e9a4d388f09ecb88`，远端 923=1572 / 1923=1447 文件，
+data 卷 2599→2599 与 2322→2322 **一个文件都没少**；重建后两实例 `/health` = `0.3.67`，
+`user_data/preferences.json` 里 `pipeline_pull_only_local=true` 与 `pipeline_schedule=16:45` 均保留。
+
+验证方式（无需登 NAS，直接用宿主 curl）：
+```bash
+curl -s http://<NAS_LAN_IP>:1923/api/custom/xueqiu-follow/status
+# 期望： "interval_seconds":600  且  "gate":{"active":false,"reason":"非交易时段",...}
+```
+
+## v0.3.66 说明（2026-11-19）｜涨跌停隔日作废 + 雪球跟单
+
+| 实例 | 版本 |
+| --- | --- |
+| 本机 exe | **0.3.66** |
+| NAS 923 | **0.3.66** |
+| NAS 1923 | **0.3.66** |
+
+### 为什么改
+
+1. **涨跌停不再跨日顺延**：用户要求「当天有效, 隔日作废」（详见客户端说明 v0.3.66 节）。
+   卖出侧同样生效：跌停当天开板就按跌停价卖掉, 全天封死则当日作废、下一轮计划重新挂新单 —— **止损不会丢**。
+2. **新增雪球跟单扩展**：`backend/app/custom/xueqiu_follow/`（client/store/engine/routes/`__init__`）+
+   前端 `frontend/src/custom/xueqiu/`。零侵入扩展, 由 `app/extensions/loader.py` 自动发现。
+
+### 部署注意
+
+- 雪球配置落在**各实例自己的** `data/user_data/extensions/xueqiu_follow/`, 923 与 1923 互不影响
+  （与「运行态相互独立」的既有约束一致）。
+- 1923 仍是「只算不拉 + 管道 16:45」, 重建后要复核这两项没被重置。
+- 雪球访问是**只读公开接口**, 不占 fuyao/tickflow 配额, 不会影响两个实例的数据源预算。
+- 防火墙：容器需要出网访问 `xueqiu.com`（HTTPS 443）。
+
+### 回滚
+
+```bash
+cd /volume1/docker/TSP && sed -i 's#image: tsp-nas:0.3.66#image: tsp-nas:0.3.65#' docker-compose.yml \
+  && docker compose up -d
+cd /volume1/docker/TSP1923 && sed -i 's#image: tsp1923:0.3.66#image: tsp1923:0.3.65#' docker-compose.yml \
+  && docker compose up -d
+```
+
+## v0.3.65 说明（2026-11-18）｜补掉第三处耦合：板块成分也走共享同步
+
+**只动 1923，923 行为不变。**
+
+### 版本
+
+| 位置 | 版本 |
+| --- | --- |
+| 本机 exe | v0.3.65 |
+| NAS 923（`TickFlow_Stock_Panel`，`tsp-nas:0.3.65`） | v0.3.65 |
+| NAS 1923（`TSP1923_Panel`，`tsp1923:0.3.65`） | v0.3.65 |
+
+### 为什么还要再来一版
+
+0.3.64 把盘后管道与盘前维表都关掉了，1923 的 `paper_settle` 也第一次跑成功。但核查日志发现
+两边 fuyao 请求数几乎相等（923=724 / 1923=723），说明还有一条路径没管：`ext_data` 的
+`PullScheduler`（概念/行业板块成分）完全无视 `pipeline_pull_only_local`，一次启用就扇出
+700+ 次 `constituents/ths-stock-list`。
+
+### 改了什么
+
+1. `backend/app/services/ext_pull.py` 加 `_only_local()` 守卫 + `_mark_skipped_only_local()`
+   记账，两个执行点都判断开关。
+2. `/volume1/docker/TSP1923/sync_from_923.sh` 增加 ext_data 的 parquet 单向同步
+   （不同步 `config.json`），重启条件纳入 `EXT_CHANGED`。
+3. `/etc/cron.d/tsp1923-data-sync` 追加 `10 17 * * *`（923 的 ext_pull 16:50 才拉完）。
+
+### 部署实测
+
+| 项 | 结果 |
+| --- | --- |
+| 上传 | `files=1393 raw_MB=16.5`、tar 4,611,105 B、md5 `a4aa4fcc4cf6f7e66e376cce6094f5be` |
+| 923 落盘 | `remote_files=1561`、data 2531→2531、9 组 marker 全 ok |
+| 1923 落盘 | `remote_files=1436`、data 2229→2229、9 组 marker 全 ok |
+| 重建 | `tsp-nas:0.3.65` / `tsp1923:0.3.65` 均 Up，旧镜像 0.3.64 已删 |
+| 其它项目 | zdkxuangu / thsquant / moviepilot(healthy) / xuding(healthy) / chromium / metacubexd / mihomo **7/7 全 Up** |
+| 本机安装包 | `TSP-Setup-0.3.65.exe` **150,124,814 B**，`data` 3226→3226 完整保留 |
+| 三方验收 | **13 项 0 失败** |
+
+### 守卫生效的硬证据
+
+| 近 15 分钟 | 923 | 1923 |
+| --- | --- | --- |
+| `fuyao.aicubes.cn` | 717 | **4** |
+| `constituents/ths-stock-list` | 711 | **0** |
+
+```
+2026-11-18 17:45:04,446 [INFO] app.services.ext_pull: PullScheduler: ext_gn_ths skipped (只算不拉模式)
+2026-11-18 17:45:04,449 [INFO] app.services.ext_pull: PullScheduler: ext_hy_ths skipped (只算不拉模式)
+```
+
+### 三条部署踩坑（本轮新增）
+
+1. `rebuild_0XXX.py` 里抓到 `HEALTH_OK` 后**立刻**再 `curl /health` 会拿到空串（容器还在预热：
+   `enriched 缓存 11.48s`、`matrix prewarm 16.8s`）→ 必须轮询。0.3.65 的 `rebuild_0365.py`
+   已把 `wait_health()` 改成 40 次 ×3s 轮询，`TOTAL FAILS` 才真能信。
+2. PyInstaller 产物落点会随工作目录漂移（`tsp.spec:31 ROOT = Path(SPECPATH).parent`）→ 打完必须
+   实测产物在 `G:\TSP\packaging\dist\TSP` 还是 `G:	ick_stock_panel\dist\TSP`，再 Move 到
+   `G:\TSP\backend\dist\TSP`（Move 前先 `New-Item -ItemType Directory -Path G:\TSP\backend\dist -Force`）。
+3. 装区里没有散落的 `_internal\app\services\ext_pull.py`（代码在 pyz 里）→ 用 `Select-String` 核对
+   新函数必然找不到，属正常；要验证只能装上后走 API/容器内 import。
+
+### 回滚
+
+把 1923 的 `pipeline_pull_only_local` 关掉即可恢复自行拉数：
+
+```bash
+docker exec TSP1923_Panel /app/.venv/bin/python -c \
+  "from app.services import preferences as p; print(p.set_pipeline_pull_only_local(False))"
+docker restart TSP1923_Panel
+```
+
+ext_data 的 rsync 同步留着无害（923 覆盖写入相同文件）。
+
+
+## v0.3.64 说明（2026-11-18）｜两实例运行隔离：1923 改为「只算不拉」
+
+**这一版只动 1923 的运行方式，923 完全不变。**
+
+### 版本
+
+| 位置 | 版本 |
+| --- | --- |
+| 本机 exe | v0.3.64 |
+| NAS 923（`TickFlow_Stock_Panel`，`tsp-nas:0.3.64`） | v0.3.64 |
+| NAS 1923（`TSP1923_Panel`，`tsp1923:0.3.64`） | v0.3.64 |
+
+### 为什么改
+
+两实例 `secrets.json` 共用同一把 `fuyao_api_key`，盘后抢同一份配额。审计实测：
+
+- 923：`crit_429 = 902`、`paper_settle` 成功 2 次
+- 1923：`crit_429 = 42`、**`paper_settle` 出现 0 次**（建账以来从未结算成功）
+- 两边报错栈一致：`FuyaoError: HTTP 429: /api/a-share/prices/historical`
+
+运行态其余部分**本来就已隔离**（账户 25 vs 23、净值行 147 vs 42、策略池各选各的、信号状态各一份、偏好各一份），共享的只有行情/维表（rsync 单向 923→1923，每天 16:30）。
+
+### 改了什么
+
+1. 新增偏好 `pipeline_pull_only_local`，`PUT /api/settings/preferences/pipeline-pull-only-local`；打开时把三个 pull 开关一并落成 false。
+2. `daily_pipeline.resolve_pull_plan()` 新增纯函数，把「到底拉什么」从 1400 行的 `run_now()` 里抽出来（便于单测，且不会真的打网络）。
+3. `run_instruments_sync(repo, pull=False)`：盘前 09:10 维表同步也受开关约束（这是唯一不走 `run_now` 的拉取入口，之前漏了），不拉但仍重建内存视图与缓存。
+4. 1923 的 `pipeline_schedule` 由 `15:35` 改为 `16:45`（排在 rsync 16:30 之后）。
+
+### 部署与执行记录
+
+| 步骤 | 结果 |
+| --- | --- |
+| 上传（`upload_0364.py`） | `files=1392 raw_MB=16.5`，tar 4,608,422 B / md5 `c529a8da42ad255e4be5439fb045bf1e`；923 data 2529→2529、1923 data 2226→2226，全部 marker ok=True |
+| 重建（`rebuild_0364.py`） | 923 `tsp-nas:0.3.64` Up、1923 `tsp1923:0.3.64` Up；**其它 7 个项目全部 Up**（zdkxuangu / thsquant / moviepilot / xuding / chromium / metacubexd / mihomo） |
+| 隔离（`isolate_1923_pull.py --apply`） | `only_local: false → true`、三个 pull 全 false、`schedule: 15:35 → 16:45`；`TOTAL FAILS: 0 / RESULT: PASS` |
+
+### 部署踩坑
+
+1. `rebuild_0364.py` 报 `TOTAL FAILS: 2 ['923_health','1923_health']` 是**假失败** —— 它在 `HEALTH_OK` 之后立刻再 curl，容器还在预热（`enriched 缓存 11.48s` / `matrix prewarm 19.69s`）。用宿主侧 `curl 127.0.0.1:923/health` 或本机直连复核即可，两者都返回 `{"status":"ok","version":"0.3.64"}`。
+2. `check_health_0363.py` 的 `TIMEOUT` 同样是脚本问题（未走 sudo + 预热期）。
+3. 容器内读 `/frontend/package.json` 失败回退 `_FALLBACK_VERSION` 是**正常噪声**（镜像内前端是构建产物，没有源码目录）。
+
+### 回滚
+
+数据页关掉「只算不拉」并改回 15:35，或直接 `docker compose down && docker compose up -d` 用上一个镜像标签。两个实例同时拉数会重新抢配额。
+
+
+## v0.3.63 说明（2026-11-18）｜信号状态落盘 + 排队单今日可否成交，三方同步
+
+| 位置 | 版本 | 动作 |
+| --- | --- | --- |
+| 本机 exe | **v0.3.63** | 已静默安装（`TSP-Setup-0.3.63.exe` 150,125,413 B），装区 data 3150 文件保留 |
+| NAS 923 | **v0.3.63** | 镜像 `tsp-nas:0.3.63`，容器 `TickFlow_Stock_Panel` |
+| NAS 1923 | **v0.3.63** | 镜像 `tsp1923:0.3.63`，容器 `TSP1923_Panel` |
+
+### 本次改了什么
+
+1. **策略信号状态落盘**（新文件 `app/strategy/monitor_signal_state.py`）：监控引擎的「今天已经看过哪些票」原本只在内存，容器一重启就清空 → 923 与 1923 两个独立实例因此每天买到的票不一样。现落盘到 `<data>/monitor_signal_state.json`，重启原样恢复。
+2. **连带修掉的真 bug**：`MonitorRuleEngine.set_rules()` 按磁盘规则 id 过滤信号状态，而模拟盘的 21 条 `paper_watch:` 是内存合成规则、不落盘 → 启动时刚恢复的状态被一次全清，文件恒为 34 字节空壳。修法：过滤集合并入合成规则前缀的 key。
+3. **排队单今日可否成交**：`paper.pending_today_hint()` + `GET /api/paper/orders` 的 `today` 字段 + 前端徽标，用当日日K与涨跌停判断这张排队单今天能不能成交（只读，不撮合）。
+
+### 部署实测
+
+- `upload_0363.py` → `TOTAL FAILS: 0 / OVERALL: 0`，923 `remote_files=1558`、1923 `remote_files=1433`，data 卷文件数前后一致（923 `2519→2519`、1923 `2217→2217`）。
+- `rebuild_0363.py` → 两实例重建并 `Up`，旧镜像已删；**其它 7 个项目容器（`zdkxuangu`/`thsquant`/`moviepilot`/`xuding`/`chromium`/`metacubexd`/`mihomo`）全部仍 Up**，部署脚本只 `docker rm -f` 本项目精确容器名、只清本项目前缀旧镜像，无全局 prune。
+- 健康复核 `check_health_0363.py` → `port 923/1923: {"status":"ok","version":"0.3.63","mode":"free"} (after 0s)`。
+- **信号状态落盘实测**（`check_signal_state_nas.py` 容器内读文件）：
+  - 修复前：`size=34 state_keys=0`（空壳，等于没做）
+  - 修复后 923：**`size=32,908 state_keys=42 seen_keys=243`**
+  - 修复后 1923：**`size=32,998 state_keys=42 seen_keys=245`**
+  - 顶部样本：`paper_watch:zdk_breakout|zdk_breakout|stock|buy_signal` 日期 `2026-11-18`、含 20 只标的
+- 终验 `verify_0363_all.py` → **TOTAL FAILS: 0 / RESULT: PASS**（本机 22 账户、923/1923 各 21 账户，`pending_today_hint` 与 `signal_state_file` 全 OK）。
+
+### 部署踩坑（本轮新增）
+
+- `rebuild_0363.py` 报 `TOTAL FAILS: 2 ['923_health','1923_health']` 是**脚本自身的假失败**：它在 curl 拿到 `HEALTH_OK` 后立刻再 curl，容器还在预热（enriched 缓存、matrix prewarm），返回空串。判定必须用轮询脚本 `check_health_0363.py`。
+- `ls -l` 取体积后要**真的判断大小**：首版 `verify_0363_all.py` 只检查文件存在（34 字节空壳也会 PASS）且没把失败计入 `fails`，导致假通过 —— 现改为 `size > 34` 且 `"state": {}` 不出现。
+- 本机装区是 pyz 打包，**没有散落的 `app/strategy/*.py`**；`Select-String` 查关键字必然 False，验证只能走 API 与数据文件。
+
+
+## v0.3.62 说明（2026-11-17）｜当天买入的票今日盈亏改用买入价当基准，三方同步
+
+| 位置 | 版本 | 动作 |
+| --- | --- | --- |
+| 本机 exe | **0.3.62** | `TSP-Setup-0.3.62.exe`，静默安装，`data` 文件数不变 |
+| NAS 923 `TickFlow_Stock_Panel` | **0.3.62** | 重建 `tsp-nas:0.3.62`，账户 21→21，`data` 2,443 文件不变 |
+| NAS 1923 `TSP1923_Panel` | **0.3.62** | 重建 `tsp1923:0.3.62`，账户 21→21，`data` 2,173 文件不变 |
+
+本次升级要点（细节见客户端说明的 v0.3.62 节）：
+
+- **修掉一个真 bug**：`paper.overview()` 的「今日盈亏」一律用昨收当基准，
+  导致**当天买入**的票把建仓前的跌幅也算成今天亏的。
+  实测 923「游资·龙头首阴低吸」的 `600892.SH` 显示 **−6,405.00（−10.00%）**，
+  实际应为 **−1,925.36（−3.23%）**。
+- 修法：按 `pos["lots"]` 的批次日期把持仓拆成老仓 / 今日买入两段，老仓用昨收、新仓用买入含费成本，
+  `day_pnl_pct` 同步改成对加权基准计算。
+- 顺带修掉收盘价缓存键缺 `data_dir` 的隐患（`_table_cache` → `(表, 目录, 分区名)`）。
+- 只影响「今天买入今天还持有」的票，隔夜老仓与「今日已清仓」口径不变。
+- 上传体积 `4,587,323 B` 级，两个实例各 7 个 marker 全部命中，`data` 卷计数前后一致。
+- 本次**不需要**跑数据修复脚本（净值逻辑没动，只是展示口径修正）。
+
+**部署护栏**（用户 m36898 要求「不要影响 NAS 上其他项目」）：
+`_deploy/rebuild_0362.py` 沿用 0.3.61 的 `check_container()` 白名单，只允许操作
+`TickFlow_Stock_Panel` / `TSP1923_Panel`；只删本项目镜像前缀的旧标签，**不做全局 `docker image prune`**。
+脚本末尾会打印全部 9 个容器状态，其余 7 个项目若掉线会被记为 `other_containers_down`。
+
+## v0.3.61 说明（2026-11-17）｜历史净值回溯修复 + 今日已清仓，三方同步
+
+| 位置 | 版本 | 动作 |
+| --- | --- | --- |
+| 本机 exe | **0.3.61** | `TSP-Setup-0.3.61.exe` 150,115,051 B，静默安装，`data` 2,869 文件不变 |
+| NAS 923 `TickFlow_Stock_Panel` | **0.3.61** | 重建 `tsp-nas:0.3.61`，账户 21→21，`data` 2,430 文件不变 |
+| NAS 1923 `TSP1923_Panel` | **0.3.61** | 重建 `tsp1923:0.3.61`，账户 21→21，`data` 2,167 文件不变 |
+
+本次升级要点（细节见客户端说明的 v0.3.61 节）：
+
+- **修掉一个真 bug**：`paper.settle_day` 补结算历史日期时，`daily_nav()` 读的是「当前」持仓与现金，
+  导致写出来的历史 nav 行错。923 上 21 个账户有 **13 个** 的 2026-11-16 行偏了 120~9,648 元
+  （合计绝对偏差 17,403.62 元），连带「今日盈亏」也算错。
+- 新增 `as_of_state()` / `recompute_nav_days()`，`settle_paper` 加 `recompute_days=3` 每日自动重算最近 3 天。
+- 新增 `paper.closed_today()` 与前端「今日已清仓」卡片。
+- **数据修复已执行**：两个容器内各跑一次 `_deploy/fix_nav_asof.py`。
+  923 → `changed_rows=13 total_abs_drift=17,403.62`；1923 → `changed_rows=0`（它没有错行）。
+- 上传体积 `4,587,323 B`（md5 `65561ae26d6f7a806cca22b227f049fb`），
+  远端 923 `1554` 文件 / 1923 `1429` 文件，`data` 卷计数前后一致。
+
+修复后 923 的 HTTP 复核：`/api/paper/overview?account=arena_fc343cf626` →
+`total=997,155.38 day_pnl=+5,937.89 (+0.60%) total_pnl=-2,844.62`，
+`closed_today` 1 条（`300829.SZ` 金丹科技，`pnl=+4,425.06` / `day_pnl=+5,093.68`）。
+
+**部署护栏**（用户 m36898 要求「不要影响 NAS 上其他项目」）：
+`_deploy/rebuild_0361.py` 里加了 `check_container()` 白名单，只允许操作
+`TickFlow_Stock_Panel` / `TSP1923_Panel`；只删本项目镜像前缀（`tsp-nas` / `tsp1923`）的旧标签，
+**不做全局 `docker image prune`**。脚本末尾会打印全部 9 个容器，
+本次实测其余 7 个（`zdkxuangu` / `thsquant` / `moviepilot` / `xuding` / `chromium` / `metacubexd` / `mihomo`）全部仍在 `Up`。
+
+## v0.3.60 说明（2026-11-16）｜决策依据字段, 三方同步
+
+| 位置 | 版本 | 动作 |
+|---|---|---|
+| 本机 exe | **0.3.60** | 重新安装（订单/成交/回合多「依据」徽标） |
+| NAS 923 `TickFlow_Stock_Panel` | **0.3.60** | 上传 + 重建镜像 |
+| NAS 1923 `TSP1923_Panel` | **0.3.60** | 同上 |
+
+本版只加字段与展示，不改撮合逻辑、不动历史数据（老订单 `detail` 为空，界面显示 `—`）。
+
+## v0.3.59 说明（2026-11-16）｜盘后结算自愈，三方版本对齐
+
+| 位置 | 版本 | 动作 |
+| --- | --- | --- |
+| 本机 exe | **0.3.59** | 已安装（`TSP-Setup-0.3.59.exe` 147,781,463 B） |
+| NAS 923 `TickFlow_Stock_Panel` | **0.3.59** | 上传 + 重建镜像 `tsp-nas:0.3.59` + 重启 |
+| NAS 1923 `TSP1923_Panel` | **0.3.59** | 上传 + 重建镜像 `tsp1923:0.3.59` + 重启 |
+
+这一版修的是 NAS 侧最要命的事故：**盘后管道被数据源限流（fuyao HTTP 429）整条打死，
+`paper_settle` 自 2026-11-11 起再没执行过，21 个模拟账户净值全部停在 11-11，
+9 笔 `next_open` 买单永久 `pending`**。
+
+* 新增 `daily_pipeline.settle_paper(repo, today)`：按账户 nav 最后日期自动补结缺失的 enriched 交易日
+  （最多 10 天），**只读本地 parquet、不联网**；分区扫描失败退化为只结当日；
+* `run_now` 抛错时 `_pipeline_then_refresh` 会兜底再调一次结算，再把异常上抛 ——
+  以后 fuyao 再 429，净值也不会再停摆；
+* 当场把 923 的 21 个账户净值补齐到 2026-11-16（按台账 as-of 重算，不是用当前现金回填），
+  9 笔陈旧 pending 一律作废（备份在容器 `/tmp/pending_backup_20261116_140651`）；
+* 实盘功能仍只在本机 exe（NAS 无桌面），NAS 上 `live-trader/status` 恒 `enabled=False`。
+
+### 本次 NAS 升级实测（2026-11-16 15:4x）
+
+* 上传：`_deploy/upload_0359.py`，一次 tar（4,738,989 B，md5 `5fd44d89563e512b4cb9d822881cd90e`）
+  向两个实例各流一次并校验 md5；远端源码 923=1544 文件 / 1923=1386 文件；
+  标记 `def settle_paper(` / `单独补跑模拟盘结算` / `max_catchup_days` / `enriched_date_set` /
+  `cache_seconds` / `_FATAL_HINTS` / `ensure_main_window_visible` / `_LIMIT_RANGE_HINT` /
+  `trim_over_cap_enabled` / `_over_cap_plan` 全部命中；`frontend/package.json` = `0.3.59`。
+* 重建：`_deploy/rebuild_0359.py`（容器 `python:3.11-slim`，健康轮询走宿主侧
+  `curl 127.0.0.1:923/1923/health`，不用容器内 curl）。
+  结果 `TickFlow_Stock_Panel tsp-nas:0.3.59 Up`、`TSP1923_Panel tsp1923:0.3.59 Up`；
+  旧镜像 `tsp-nas:0.3.58` / `tsp1923:0.3.58` 已清理。
+* `data` 卷：923 `2351 → 2353`、1923 `2022 → 2024`（增量均为 `upgrade_guard` 运行时产物），
+  **账户数都是 21 → 21 不变**。
+
+### 1923 的重大发现：建账以来一次都没结算过
+
+升级后验收首轮 1923 报 `nav_last_date = None`，继续查：
+
+* `find /app/data/paper -name daily.jsonl | wc -l` → 923 = **21**，1923 = **0**；
+* `grep -c paper_settle backend.log*` → 1923 **全是 0**；
+* 日志里 4 次 `scheduled daily_pipeline failed`（11-11 / 11-12 / 11-13 / 11-16 15:35-15:36），
+  15:36 窗口逐字 `GET https://fuyao.aicubes.cn/api/a-share/prices/historical-batch ... HTTP/1.1 429`
+  → `扶摇批量日K不可用,回退单标的接口 (10 只): HTTP 429`，管道死在第 1 步。
+
+⇒ 1923 自建账起，`paper_settle` 一次都没成功执行过。用新代码在容器内直接补跑：
+
+```
+docker cp /tmp/_settle1923.py TSP1923_Panel:/tmp/_settle1923.py
+docker exec TSP1923_Panel /app/.venv/bin/python /tmp/_settle1923.py
+```
+
+（容器内**没有** `app.settings` 模块，数据目录直接写 `Path("/app/data")`；
+容器 python 必须用 `/app/.venv/bin/python`，系统 python 没装 polars。）
+
+结果：`days = ['2026-11-16']`、`filled = 17`、`accounts_processed = 21`、`errors = 0`、
+`nav covered = 21 / 22`（22 个目录含一个历史空目录 `arena_1716b12553`）。
+成交台账合计 **93 笔**：`{'2026-11-12': 31, '2026-11-13': 17, '2026-11-16': 45}`
+—— 一次 `settle_paper` 把三天积压全部撮合完。
+
+### 验收（`_deploy/verify_nas_0359.py`）
+
+**TOTAL FAILS: 0 / RESULT: PASS**，两实例逐项：
+
+`health 200 0.3.59 free`、`login 200`、`accounts n=21`、`plan_config_keys missing=none`、
+`pos_pct_today` 923=6/6 / 1923=3/3、`nav_last_date=2026-11-16`、
+`regime 2026-11-16 weak`、`timing as_of=2026-11-16 risk_off exp=0.35`、`live_safe_default enabled=False`。
+
+### 1923 剩余 2 笔 pending 是正常的当日排队
+
+`arena_42b16802eb 603381.SH sell 8900` / `arena_f862db7033 603381.SH sell 9000`，
+都是 **2026-11-16 09:33** 创建，原因「触及跌停 18.28 卖不出（模拟）；排队次日重试 (1/3)」
+—— 当天跌停卖不掉的正常顺延，次日结算自动重试，**不需要人工处置**。
+
+
+## v0.3.58 说明（2026-11-16）｜本机与两个 NAS 实例**全部对齐到 0.3.58**
+
+用户 m35691：「nas上尽量保持版本一致」→ 923 与 1923 均已从 0.3.56 升级到 **0.3.58**。
+
+| 位置 | 版本 | 本次动作 |
+| --- | --- | --- |
+| 本机 exe（Windows） | **0.3.58** | 交易主窗口隐藏自动还原 + 涨跌停提示框不再卡 60 秒 |
+| NAS 923（TickFlow_Stock_Panel） | **0.3.58** | 源码上传 + 重建镜像 `tsp-nas:0.3.58` + 重启，`data` 卷不动 |
+| NAS 1923（TSP1923_Panel） | **0.3.58** | 源码上传 + 重建镜像 `tsp1923:0.3.58` + 重启，`data` 卷不动 |
+
+### 本次 NAS 升级实测（2026-11-16 12:4x）
+
+* 上传：`_deploy/upload_0358.py`，一次 tar（4,730,841 B，md5 `5ee916dc39e4d1baacb24fb3089333c2`）
+  向两个实例各流一次并校验 md5；远端源码 923=1543 文件 / 1923=1385 文件。
+* 标记校验：`cache_seconds`(5) `_FATAL_HINTS`(2) `find_fatal_dialog`(5) `session_locked`(3)
+  `ensure_main_window_visible`(4) `_enum_tops_all`(2) `_LIMIT_RANGE_HINT`(3)
+  `trim_over_cap_enabled`(2) `trail_from_high_threshold`(1) `_over_cap_plan`(2) 全部命中；
+  `frontend/package.json` 版本 = `0.3.58`。
+* 重建：`_deploy/rebuild_0358.py`（J1900 上 `docker compose build` 各约 5~8 分钟，
+  `setsid nohup` 脱离 SSH + `SCRIPT_DONE` 哨兵；健康轮询改**宿主侧** `curl 127.0.0.1:923/1923/health`
+  —— 容器是 python:3.11-slim **没有 curl**，0.3.56 那次 `docker exec curl` 造成过假失败）。
+* 结果：`TickFlow_Stock_Panel tsp-nas:0.3.58 Up`、`TSP1923_Panel tsp1923:0.3.58 Up`；
+  旧镜像 `tsp-nas:0.3.56` / `tsp1923:0.3.56` 已清理。
+* `data` 卷：923 `2337 → 2339`（+2）、1923 `2018 → 2020`（+2），**账户数都是 21 → 21 不变**；
+  增量是运行时产物（`upgrade_guard/reports/0.3.56_to_0.3.58_*/report.json` +
+  `upgrade_guard/state.json` 等），不是数据丢失。
+* 验收 `_deploy/verify_nas_0358.py` → **20 项断言 0 失败 / RESULT: PASS**：
+  两个实例 `/health` 均 `0.3.58 mode=free`；登录后 21 个账户；`plan_config` 的 8 个新配置键
+  （`trim_over_cap_enabled`/`trim_to_cap_ratio`/`trail_from_high_enabled`/`trail_from_high_pct`/
+  `trail_min_profit_pct`/`trail_from_high_ratio`/`trail_regime_adjust`/`require_fresh_state`）全在且为默认值；
+  `state_freshness ready=True date=2026-11-16`；`regime 2026-11-16 weak`；
+  `timing as_of=2026-11-16 state=risk_off exposure=0.35`；
+  `/api/custom/live-trader/status` 200 且 `enabled=False`（NAS 无桌面，实盘只在本机 exe）。
+
+## v0.3.57 说明（2026-11-14）｜实盘三个真 bug 修复，仍只影响本地 exe
+
+| 位置 | 版本 | 本次动作 |
+|---|---|---|
+| 本机 exe（Windows） | **0.3.57** | 升级：验证码降频（`cache_seconds=20` 读表缓存）+ 失败框不再被吞 + 锁屏拦截 |
+| NAS 923（`TickFlow_Stock_Panel`） | 0.3.56 | 不动（实盘页面在 Linux 容器里没有 GUI，用不了） |
+| NAS 1923（`TSP1923_Panel`） | 0.3.56 | 不动（同上） |
+
+实盘功能只在本地 Windows exe 里可用 —— 它靠 GUI 自动化驱动本机同花顺客户端，
+NAS 容器没有桌面，跑不了。所以本次**不需要对 NAS 做任何操作**。
+
+
+> 部署时间：2026-11-11 · 版本 **v0.3.48**（NAS 两实例）；本机 exe 已到 **v0.3.55**（实盘功能只在本机，NAS 不升级）
+>
+> **v0.3.55 说明（2026-11-13）｜「计划仓位」按今天重算 + 超额提示，仍只影响本地 exe，NAS 不动**
+>
+> 用户 m33408 第 3 条：计划仓位拿建仓那天的冻结值跟今天的上限比，看着像算错。
+> 改动（纯展示口径，不动铁律）：①后端新增 `trade_plan.plan_pos_today()` 按今天情绪周期重算 →
+> `GET /api/paper/plans` 每条计划多回 `pos_pct_today`（原 `pos_pct` 冻结值保留）；
+> ②前端「今日决策」主展示改为「按今天」，灰字对照「建仓时冻结」；
+> ③新增超额提示行「当前仓位 X% 超出今日上限 Y% 共 Z 个百分点 —— 今天不会再买（不会自动卖）」；
+> ④底部「口径」改成分行说明。用户选择：超额只提示不买入、**不开启自动减仓**。
+> 回归 pytest 174 passed / vitest 117 files 849 passed / tsc 0。**NAS 两实例仍 0.3.48，无动作。**
+>
+> **v0.3.54 说明（2026-11-13）｜情绪周期"昨天的数"不再影响今天买入，仍只影响本地 exe，NAS 不动**
+>
+> 用户 m32932：「9:25 竞价结束了大盘择时更新了，怎么情绪周期还是昨天的」。
+> 两个真 bug：①`main.py` 后台补算线程 09:09 那一轮判「窗口外」睡满 1800 秒 →
+> **09:39 才醒**（改 `seconds_until_next_refresh()`，最多睡到 09:15）；
+> ②开盘初期节奏太慢 —— 情绪周期依赖**全市场 5500+ 只**的当天 enriched（实测 09:34:35 落盘），
+> 旧版 3 分钟节奏最坏 09:37 才刷出来（改 **09:30-09:50 每 60 秒**，约 09:35 可见）。
+> 新增闸门 `require_fresh_state`：情绪周期没到今天 → **两条自动买入路径都先不买**
+> （计划留 pending 到点自动买），**卖出永远不受影响**；无 `regime_history` 视为就绪。
+> 回归 370 passed / vitest 849 passed / tsc 0。
+> 详见 `使用说明-TSP客户端.md` 的 v0.3.54 节。
+>
+> | 位置 | 版本 | 本次动作 |
+> |---|---|---|
+> | 本机 exe（`%LOCALAPPDATA%\Programs\TSP`） | **0.3.54** | 静默覆盖安装（装区 `data/` 保留） |
+> | NAS 923 `http://<NAS_LAN_IP>:923` | 0.3.48 | 不动 |
+> | NAS 1923 `http://<NAS_LAN_IP>:1923` | 0.3.48 | 不动 |
+>
+> **v0.3.52 说明（2026-11-13）｜真实下单跑通，仍只影响本地 exe，NAS 不动**
+>
+> 0.3.51 打通了「读」（资金/持仓/委托/成交），0.3.52 打通了「写」（真实下单 + 撤单）。
+> 真因：下单页价格框会预填上一个值，而 `^a{DEL}` 在 MFC 自绘 Edit 上**完全不生效**，
+> `set_edit_text` 无效、`type_keys` 只会**追加** → 价格变成 `11.11831183` → 客户端弹
+> 「委托价格的小数部分应为 2 位」模态框 → 提交卡死，委托一条也不产生。
+> 修法：`fill_by_message()` 用 `EM_SETSEL(0,-1)` + `WM_CLEAR` + 逐字符 `WM_CHAR` 清空重写；
+> 提交后 `_auto_confirm_dialogs()` 处置提示框（遇到「小数部分」直接取消并报错，绝不错发单）；
+> `_lookup_entrust_no()` 自己回查合同号（easytrader 的 `trade()` 正常提交时也返回 `None`）。
+> 真机 E2E **PASS**：挂 100 股 @ 11.83（现价 12.86）→ 委托出现 `no=1353` → 撤单 → `内部撤单`、存活 0、资金未变。
+> 详见 `使用说明-TSP客户端.md` 的 v0.3.52 节。
+>
+> | 位置 | 版本 | 本次动作 |
+> |---|---|---|
+> | 本机 exe（`%LOCALAPPDATA%\Programs\TSP`） | **0.3.52** | 静默覆盖安装（装区 `data/` 保留） |
+> | NAS 923 `http://<NAS_LAN_IP>:923` | 0.3.48 | 不动 |
+> | NAS 1923 `http://<NAS_LAN_IP>:1923` | 0.3.48 | 不动 |
 >
 > **v0.3.51 说明（2026-11-12）｜同花顺拷贝保护过验证码，仍只影响本地 exe，NAS 不动**
 >
@@ -1192,3 +2003,20 @@ return Math.min(Math.max(width, minWidth), maxWidth)
 构建本身已成功，但脚本挂在打印那一步、没走到 `up -d`。解法：脚本开头
 `sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")`，
 或设 `$env:PYTHONIOENCODING="utf-8"`。
+
+## v0.3.56 说明（2026-11-13）｜超额减仓 + 冲高回落保护，923 与 1923 均已升级
+
+用户 m34020：「nas上923端口和1923也要同步更新一下」。
+
+| 位置 | 版本 | 动作 |
+|---|---|---|
+| 本机 exe | **0.3.56** | `TSP-Setup-0.3.56.exe` 静默覆盖安装，`data` 2361 文件全保留 |
+| NAS 923（生产） | **0.3.56** | 源码树重传 + `tsp-nas:0.3.56` 重建 + 重启容器，21 个账户全保留 |
+| NAS 1923（独立） | **0.3.56** | 源码树重传 + `tsp1923:0.3.56` 重建 + 重启容器，21 个账户全保留 |
+
+本轮只改判定逻辑（超额减仓 / 冲高回落），**没有新增数据表、没有改数据格式**，
+所以两个实例的 `data` 卷不需要做任何迁移。cron `30 16 * * *` 的 923→1923 数据同步脚本不变。
+
+部署脚本：`G:\TSP\_deploy\upload_0356.py`（一次打包、向两个实例各流一次，校验 md5）、
+`G:\TSP\_deploy\rebuild_0356.py`（逐个实例 sed image tag → compose build → 重启 → 轮询
+`/health` 到 0.3.56 → 比对 data 文件数/账户数）。
