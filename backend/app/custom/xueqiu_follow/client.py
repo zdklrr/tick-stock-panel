@@ -240,6 +240,32 @@ class XueqiuClient:
         # 正确的做法是沿 `prev_bebalancing_id` 回溯整条链, 用每一笔的
         # `target_weight` (= 调仓后权重) 从根往前滚出完整持仓。
         if not parsed:
+            # v0.3.79 (用户 m44475): 先试登录态下的 `current.json` —— 它带着
+            # **完整持仓** (实测 4/5 个目标只有这条路拿得到)。拿不到再退回
+            # 增量跟单 (`source="none"`)。
+            try:
+                cur = self.cube_current(symbol)
+            except XueqiuError as exc:
+                logger.info("雪球组合 %s 读当前持仓失败: %s", symbol, exc)
+                cur = {}
+            if cur.get("holdings"):
+                # 用当前持仓。锚点也换成 current.json 那笔 —— 持仓与调仓号必须
+                # 同源, 否则 `pending_rebalances` 会从一个「比持仓更旧」的点开始
+                # 往回走, 把已经体现在 holdings 里的变动再跟一遍。
+                return {
+                    "symbol": payload.get("symbol"),
+                    "name": payload.get("name"),
+                    "owner_id": payload.get("owner_id"),
+                    "net_value": payload.get("net_value"),
+                    "total_gain": payload.get("total_gain"),
+                    "last_rb_id": cur.get("rb_id") or payload.get("last_rb_id"),
+                    "last_success_rb_id": success.get("id"),
+                    "last_success_at": _ms_to_iso(success.get("created_at")),
+                    "holdings": cur["holdings"],
+                    "holdings_source": cur.get("holdings_source") or "current",
+                    "current_rb_id": cur.get("rb_id"),
+                    "current_cash": cur.get("cash"),
+                }
             # v0.3.77 (用户 m43490 实测): 这里**不再回溯长链**。实测 ZH3498358 /
             # ZH3259672 的调仓链深 200 步以上仍未到根 (逐步 sleep 1.4s 要 362 秒),
             # 放在同步路径里必然超时、还会被雪球限流。正确做法是让上层
@@ -258,10 +284,59 @@ class XueqiuClient:
             "last_success_rb_id": success.get("id"),
             "last_success_at": _ms_to_iso(success.get("created_at")),
             "holdings": parsed,
-            # 持仓来源: "show" = 组合详情直接给的; "rb:<id>" = 从调仓明细反推的。
+            # 持仓来源: "show" = 组合详情直接给的; "current:last_rb" /
+            # "current:last_success_rb" = 登录态下 current.json 给的完整持仓;
+            # "none" = 都拿不到, 只能按调仓明细增量跟随。
             # 前端与日志用它判断「这个组合的持仓是否可信」, 不参与买卖计算。
             "holdings_source": source,
         }
+
+    def cube_current(self, symbol: str) -> dict:
+        """组合**当前完整持仓** (走需登录的 `/cubes/rebalancing/current.json`)。
+
+        v0.3.79 (用户 m44475 现场): `show.json` 对一部分组合把
+        `last_rebalancing` / `last_success_rebalancing` / `view_rebalancing`
+        整段返回 null (实测 ZH3259672 / ZH3498358 / ZH3649385 / ZH3656719 全是
+        这样, 5 个目标里 4 个拿不到持仓), 于是只能走「增量跟单」—— 永远无法
+        整体对齐, 模拟盘会一直留着组合里早就清掉的票。
+
+        实测发现: 用户扫码登录之后 (`cookie` 里有 `xq_is_login`),
+        `current.json` 从「恒 400 error_code 10022」变成 200, 而且
+        **`last_rb.holdings` 就是完整的当日持仓**, 还带 `stock_name` /
+        `weight` / `segment_name`(行业) —— 这正是「组合当天完整持仓」的数据源。
+
+        `status` 为 `failed` / `canceled` 的调仓同样带完整 holdings (实测
+        ZH3636516 最新一笔 status=failed 但有 3 条 holdings), 所以不按状态过滤。
+
+        匿名访问时这个接口会 400, 上层必须能容忍 (`holdings` 返回空 + 
+        `source="none"`), 保持 v0.3.77 的增量跟单不动。
+        """
+        symbol = (symbol or "").strip().upper()
+        if not symbol:
+            raise XueqiuError("组合代码不能为空")
+        self._boot()
+        payload = self._cached(
+            f"current:{symbol}",
+            lambda: self._get(f"/cubes/rebalancing/current.json?cube_symbol={symbol}"),
+        )
+        if not isinstance(payload, dict):
+            raise XueqiuError("组合当前调仓格式异常")
+        # 优先用最后一笔「成功」的, 没有再退回最后一笔 (可能与 show.json 的
+        # last_rb_id 不同: current.json 的 last_rb 含 failed/canceled)。
+        for key in ("last_success_rb", "last_rb"):
+            rb = payload.get(key) or {}
+            rows = rb.get("holdings") or []
+            if rows:
+                return {
+                    "rb_id": rb.get("id"),
+                    "status": rb.get("status"),
+                    "created_at": _ms_to_iso(rb.get("created_at")),
+                    "cash": rb.get("cash"),
+                    "holdings": _parse_holdings(rows),
+                    "holdings_source": f"current:{key}",
+                }
+        return {"rb_id": None, "status": None, "created_at": None,
+                "cash": None, "holdings": [], "holdings_source": "none"}
 
     def cube_rebalance(self, rb_id: int | str) -> dict:
         """某一次调仓的逐笔变动 —— 跟单执行只要这个。"""
@@ -449,6 +524,9 @@ def _parse_holdings(rows) -> list[dict]:
             "symbol": _to_std_symbol(sym),
             "name": row.get("stock_name"),
             "weight": _weight_of(row.get("weight")),
+            # v0.3.79 (用户 m44475 第二条「显示的还不够详细」): 雪球 holdings
+            # 里带 segment_name (行业板块), 顺手带上给界面展示, 不参与计算。
+            "industry": (str(row.get("segment_name") or "").strip() or None),
         })
     return out
 

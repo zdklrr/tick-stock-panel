@@ -47,7 +47,18 @@ _TARGET_DEFAULT: dict = {
     "last_check_at": None,
     "last_status": None,        # ok / error / skipped
     "last_message": None,
-    "last_orders": [],          # 最近一次执行产生的订单摘要 (给界面看)
+    # v0.3.80 (用户 m44862「当天的跟单记录都会显示在界面里吧」): 这里原来是
+    # 「最近一次执行」的订单, 一天跑多次时后一次会把前一次整批覆盖 —— 实测
+    # 龙归一 2026-11-24 当天有 5 笔雪球委托, 界面只剩最后 1 笔。现在改成
+    # **按自然日累积**, `last_orders_day` 记这是哪一天的那一批, 跨日自动清空。
+    "last_orders": [],
+    "last_orders_day": None,    # last_orders 属于哪个自然日 (YYYY-MM-DD)
+    # v0.3.79 (用户 m44475 第二条): 组合**当天完整持仓快照**, 给界面直接展示,
+    # 不用每次刷新都去打雪球接口。每一项 {symbol, name, weight, industry}。
+    "last_holdings": [],
+    # 持仓来源: show / current:last_rb / current:last_success_rb / none
+    "last_holdings_source": None,
+    "last_holdings_at": None,   # 快照时间 (ISO 字符串)
 }
 
 

@@ -1,5 +1,163 @@
 # TSP 面板 — NAS 部署说明
 
+## 2026-11-24：1923 实例下线，只保留 923
+
+NAS 内存不足，1923 实例（容器 `TSP1923_Panel`、目录 `/volume1/docker/TSP1923`、
+镜像 `tsp1923:*`）已由用户删除，**以后只维护 923 一个实例**。
+
+因此：
+
+- `_deploy/upload_*.py`、`_deploy/rebuild_*.py`、`_deploy/verify_*_all.py`
+  的实例清单都只剩 923，不再尝试写 `/volume1/docker/TSP1923`（写了必然失败）；
+- 早期文档里关于「1923 只算不拉 / 管道 16:45 / 两实例隔离」的描述保留为历史记录，
+  已不再适用于当前部署；
+- NAS 上 `tsp1923:0.3.78` 镜像仍在（2.65GB），如需要腾空间可自行
+  `docker rmi tsp1923:0.3.78`（本次未动，避免误删）。
+
+### 本机账户与雪球跟单同步到 923
+
+用户在本机 exe 上新建了 2 个模拟盘账户与 2 个雪球跟随目标，已同步到 923：
+
+| 组合 | 代码 | 雪球用户 | 模拟盘账户 |
+| --- | --- | --- | --- |
+| 果上随缘20cm | ZH3259672 | 炼气期四层 | `acc_mwnnlio8o` 炼气期四层果上随缘20cm |
+| 无问西东 | ZH3498358 | 炼气期四层 | `acc_mwnnkswfr` 炼气期四层无问西东 |
+| 龙归一 | ZH3636516 | 木反玄 | `acc_mwnbhtyrt` 木反玄 |
+| 2026学习组合 | ZH3649385 | Cogisurge | `acc_mwt83umrc` Cogisurge |
+| 超额收益 | ZH3656719 | 只做超额收益 | `acc_mwt84zwwo` 只做超额收益 |
+
+同步脚本 `_deploy/sync_to_923.py`（默认 dry-run，`--apply` 才写）：
+
+- 同步整个账户目录（`account.json` / `orders/` / `nav/` / `fills.jsonl` /
+  `positions.json` / `plans/`），保证 NAS 上的委托台账与本机一致；
+- 同步 `config.json`（含本机扫码登录得到的 cookie，`cookie_len=915`）
+  与全部 `targets/*.json`、`applied.json`（含 `born` 世代）；
+- 每个被覆盖的文件先备份成 `.bak-<时间戳>`；
+- 只写上述路径，不碰其它账户、策略池、`preferences.json`、行情数据。
+
+实测结果（2026-11-24）：`extracted 40` → `accounts_total 30`、5 个目标全部就位，
+`config dry_run=False cookie_len=915`；HTTP 复核 5 个账户名称与本金一致、
+5 个目标 `effective_dry_run=False` 且跟单记录都带股票名称。
+
+## v0.3.82：关闭从 GitHub 获取自动更新（NAS 923 已同步更新）
+
+### 改动
+
+- `frontend/src/lib/updateCheck.ts`：`UPSTREAM_UPDATES_ENABLED = false`，`checkForUpdate()` 直接落 `disabled`，`useUpdateCheck()` 不再定时轮询。
+- `frontend/src/pages/settings/About.tsx`：关于页显示「已关闭上游更新检查 · 二次开发版自行发布」。
+- `frontend/src/lib/updateCheck.test.ts`：改为断言「不发网络请求」。
+
+### NAS 侧实测（923）
+
+```
+docker exec TickFlow_Stock_Panel sh -c 'cd /app/static/assets; ls *.js | wc -l; grep -l api.github.com *.js'
+  -> COUNT=216   GH=(空)   CLOSE=About-B_YzNKy8.js
+源码 frontend/src/lib/updateCheck.ts 6648B 含 UPSTREAM_UPDATES_ENABLED = false / v0.3.82 / 二次开发版
+容器 TickFlow_Stock_Panel|tsp-nas:0.3.82|Up    health version=0.3.82 mode=free
+```
+
+### 同步记录
+
+- 上传 `upload_0382.py` → 28 组 marker 全 ok，`TOTAL FAILS: 0`，两实例 `remote version 0.3.82`。
+- 重建 `rebuild_0382.py` → `tsp-nas:0.3.82|Up`，`removed tsp-nas:0.3.81`，`TOTAL FAILS: 0`；其它 9 个容器全 Up。
+- 验收 `verify_0382_all.py` → **17 项全 PASS**（两端版本/5 目标/非演练/持仓快照 5/5 + 源码标记 + 镜像内静态包零 GitHub 端点）。
+
+### 顺带：NAS 空间清理（本轮同期）
+
+| 项 | 释放 |
+| --- | --- |
+| `docker builder prune -af`（1217 条构建缓存） | 137.7 GB |
+| `alpha_data` / `alpha_hf_cache` / `ollama_data` 三个 volume | 1.75 GB |
+| `linuxserver/chromium` 容器 + 镜像 | 3.27 GB |
+| `naspanel` 旧镜像 9 个（只留 1.2.0） | ~1 GB |
+
+`/volume1` 可用空间 2.4T → **2.53T**。
+
+## v0.3.81：龙归一三连修复（NAS 923 已同步更新）
+
+用户 2026-11-25 反馈龙归一组合的持仓与跟单记录对不上，查出三个叠加的 bug，三处全部修复并已同步到 NAS 923（`tsp-nas:0.3.81`）。
+
+### 三个 bug
+
+| # | 现象 | 根因 | 修法 |
+| --- | --- | --- | --- |
+| 1 | 同一只票连续挂 5 轮买单（603030 连挂 230900/229600/225900…），现金被挤空 | 市价单当天不撮合，下一轮读到的持仓还是 0 股，于是每轮都重算「买 N 股」 | `plan_orders` 加 `pending_buys`/`pending_sells`，按「已成交 + 在途」算到位量 |
+| 2 | 组合清仓了，账户还留着（603030 剩 401 股 × 2.61 = 1305 元） | 低于 `min_order_value`（2000 元）被静默跳过 | 清仓（目标权重 ≤ 0）一律不受最小金额限制 |
+| 3 | 组合已清掉的票，之前挂的买单全成交，账户反而持有 231,400 股 | 只下单不撤单 | 新增 `_cancel_stale_buys()`，主动撤掉组合已不要的跟单买单 |
+
+### 安全约束（刻意保留的保守设计）
+
+- **只撤 `source=xueqiu` 的跟单**，手动单 / 策略单不碰；
+- **没有完整持仓快照时一律不撤** —— 不知道组合还要不要它，宁可留着；
+- 撤单失败只记日志，不打断跟单；
+- **卖出仍然不受任何择时/风险/门槛影响**（既有铁律不破）。
+
+### 实测
+
+```
+修复前: 只买 301391 400 股、600576 1000 股 —— 零卖出
+修复后: sell 603030 500 股 @2.61 = 1,305 元 (清仓能卖了)
+        buy  301391 500 股 @54.9 / buy 600576 200 股 @4.98
+```
+
+### NAS 同步记录
+
+- 上传：`G:\TSP\_deploy\upload_0381.py` → `TOTAL FAILS: 0`，25 组 marker 全 ok，`remote version: "0.3.81"`；
+- 重建：`G:\TSP\_deploy\rebuild_0381.py` → `TickFlow_Stock_Panel|tsp-nas:0.3.81|Up`，`removed tsp-nas:0.3.80`，`HEALTH_OK after 2s`；
+- 其它 9 个容器全部仍在运行（naspanel / hermes / songloft / zdkxuangu / thsquant / moviepilot / xuding / metacubexd / mihomo）；
+- 验收：12 项 PASS / 0 FAIL（两端 0.3.81、5 个目标、持仓快照 5/5、状态已刷新为 filled/expired、无 pending 方向的错单）。
+
+### 附：chromium 容器已删除
+
+按用户要求删除（不用它，占 271 MB 内存 + 3.27 GB 镜像）。删除前 `docker inspect` 备份在 `_verify/chromium_inspect_backup.json`。删除后 NAS 可用内存 2,629 → 2,717 MB。
+
+## v0.3.80：跟单方向 / 状态 / 当天买卖（NAS 923 已同步更新）
+
+与客户端同一版本，`tsp-nas:0.3.80`。三条改动：
+
+1. **组合在卖却买入** —— `plan_orders` 加 `no_buy_symbols`，按 pending 窗口的
+   `prev_weight → target_weight` 判断方向，组合降权且我们空仓时本次不买。
+2. **状态永远 pending** —— `_enrich_last_orders` 读取时按订单号刷新
+   `status / filled_at / fill_price / status_reason`。
+3. **当天买卖分不清** —— 界面加时间列、方向色块、组合动作列、当日买卖汇总；
+   跟单记录按自然日累积（上限 200 条）。
+
+实测（923）：`version=0.3.80`、5 个目标全在、全部真实下单模式、
+9 条跟单记录状态分布为 `filled: 8, 其余 1`。
+
+## v0.3.79：组合当天完整持仓 + 跟单页持仓面板
+
+与客户端同版本。核心变化是**能真正拿到组合的完整持仓了**。
+
+### 取数顺序
+
+```
+show.json 的 holdings（有就用）
+  ↓ 没有
+current.json 的 last_success_rb.holdings / last_rb.holdings（完整持仓 + 行业）
+  ↓ 还是没有
+增量跟单（只动调仓明细里出现的票）
+```
+
+`current.json` 是**需登录**接口（匿名恒 `400 error_code 10022`）。
+所以要在页面上「贴登录 cookie」或用「打开登录窗口」扫码登录一次，
+NAS 才能拿到完整持仓；没登录时仍按 v0.3.77 的增量方式跟单，不会报错。
+
+### 界面
+
+每张组合卡片在「跟单记录」上方多一块「组合当天持仓 · N 只 · 股票 X% / 现金 Y%」
+表格（股票 / 行业 / 权重，按权重降序）。雪球某次没给持仓时标黄字
+「雪球未给完整持仓」并保留上一份快照。
+
+### 升级
+
+```bash
+cd /volume1/docker/TSP && docker compose up -d --build
+```
+
+升级后 `/health` 应显示 `version: 0.3.79`；其它容器不受影响。
+（1923 实例已在 2026-11-24 下线，只需维护 923。）
+
 ## v0.3.78：跟单记录显示持仓变化
 
 与客户端同版本。跟单记录表新增「持仓变化」列，直接显示

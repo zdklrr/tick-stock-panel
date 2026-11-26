@@ -23,6 +23,8 @@ export interface XueqiuHolding {
   symbol: string
   name: string | null
   weight: number
+  /** 行业板块 (雪球 segment_name), 仅展示 — v0.3.79 用户 m44475 */
+  industry?: string | null
 }
 
 export interface XueqiuTrade {
@@ -92,10 +94,29 @@ export interface XueqiuOrderResult {
   ok: boolean
   dry_run?: boolean
   order_id?: string | null
+  /**
+   * 订单**当前**状态 (v0.3.80, 用户 m44929 第二条): pending 待成交 / filled 已成交 /
+   * cancelled 已撤单 / expired 已过期。由后端读取时按订单号回台账刷新, 不是下单
+   * 那一刻的快照。
+   */
   status?: string | null
+  /** 状态补充说明 (驳回/过期原因) — v0.3.80 */
+  status_reason?: string | null
+  /** 成交时间与成交价 (已成交时才有) — v0.3.80 */
+  filled_at?: string | null
+  fill_price?: number | null
+  /**
+   * 组合这次对这只票的动作: prev_weight → target_weight (v0.3.80, 用户 m44929 第三条)。
+   * 界面显示「组合 50.34%→0%」, 一眼看出组合是在卖还是在买。
+   */
+  combo_from?: number | null
+  combo_to?: number | null
+  /** 这一批单的下单时间 (v0.3.80, 用户 m44929 第三条) */
+  placed_at?: string | null
   error?: string | null
 }
 
+/** 组合当天完整持仓快照 (v0.3.79, 用户 m44475 第二条)。 */
 export interface XueqiuTarget {
   id: string
   enabled: boolean
@@ -116,6 +137,12 @@ export interface XueqiuTarget {
   effective_dry_run?: boolean
   /** 被谁挡住真实下单的可读原因; 真实下单时为 null */
   dry_reason?: string | null
+  /** 组合当天完整持仓快照 (v0.3.79, 用户 m44475 第二条) */
+  last_holdings?: XueqiuHolding[]
+  /** 快照来源: show / current:last_rb / current:last_success_rb / none */
+  last_holdings_source?: string | null
+  /** 快照时间 (ISO) */
+  last_holdings_at?: string | null
 }
 
 export interface XueqiuAppliedEntry {

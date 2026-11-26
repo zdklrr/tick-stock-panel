@@ -3,7 +3,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { ScrollText, ExternalLink, CheckCircle2, Download, RefreshCw, Sparkles, Scale, Heart, Rocket, X } from 'lucide-react'
+import { ScrollText, ExternalLink, CheckCircle2, Download, RefreshCw, Sparkles, Scale, Heart, Rocket, X, Ban } from 'lucide-react'
 import { useVersion } from '@/lib/useSharedQueries'
 import { useUpdateCheck } from '@/lib/updateCheck'
 import { Modal } from '@/components/Modal'
@@ -20,6 +20,7 @@ export function SettingsAboutPanel() {
     status: updateState,
     info: updateInfo,
     check: checkUpdate,
+    enabled: updatesEnabled,
   } = useUpdateCheck()
 
   // ===== 侧栏下载图标深链 (?autoupdate=1): 滚动定位到本行并自动执行一次检查 =====
@@ -121,7 +122,13 @@ export function SettingsAboutPanel() {
         <div ref={updateRowRef} className="flex scroll-mt-24 items-center justify-between gap-4 py-2">
           <div className="min-w-0">
             <div className="text-sm text-foreground">检查更新</div>
-            {updateState === 'found' && updateInfo ? (
+            {!updatesEnabled ? (
+              // v0.3.82 (用户 m46010): 二次开发版不再联网比上游版本
+              <div className="mt-0.5 inline-flex items-center gap-1.5 rounded-full border border-border bg-elevated px-2 py-0.5 text-[11px] text-muted">
+                <Ban className="h-3 w-3" />
+                已关闭上游更新检查 · 二次开发版自行发布
+              </div>
+            ) : updateState === 'found' && updateInfo ? (
               <div className="mt-0.5 inline-flex items-center gap-1.5 rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[11px] text-accent">
                 <Sparkles className="h-3 w-3" />
                 发现新版本
@@ -149,7 +156,7 @@ export function SettingsAboutPanel() {
               <ExternalLink className="h-3.5 w-3.5" />
               官网
             </a>
-            {updateState === 'found' && updateInfo && (
+            {updatesEnabled && updateState === 'found' && updateInfo && (
               <a
                 href={updateInfo.url}
                 target="_blank"
@@ -161,22 +168,24 @@ export function SettingsAboutPanel() {
                 前往下载 v{updateInfo.latest.replace(/^v/, '')}
               </a>
             )}
-            <button
-              onClick={checkUpdate}
-              disabled={updateState === 'checking'}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-btn text-xs
-                         bg-elevated text-secondary hover:text-foreground transition-colors
-                         disabled:opacity-50"
-            >
-              {updateState === 'checking' ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-              ) : updateState === 'latest' ? (
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-              {updateState === 'checking' ? '检查中…' : updateState === 'latest' ? '已检查' : '检查更新'}
-            </button>
+            {updatesEnabled && (
+              <button
+                onClick={checkUpdate}
+                disabled={updateState === 'checking'}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-btn text-xs
+                           bg-elevated text-secondary hover:text-foreground transition-colors
+                           disabled:opacity-50"
+              >
+                {updateState === 'checking' ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : updateState === 'latest' ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                {updateState === 'checking' ? '检查中…' : updateState === 'latest' ? '已检查' : '检查更新'}
+              </button>
+            )}
           </div>
         </div>
       </section>

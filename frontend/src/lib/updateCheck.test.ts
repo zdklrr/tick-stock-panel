@@ -6,17 +6,12 @@ vi.mock('@/lib/useSharedQueries', () => ({
   useVersion: () => ({ data: undefined }),
 }))
 
-import { checkForUpdate, compareVersion, getUpdateState } from './updateCheck'
+import { checkForUpdate, compareVersion, fetchLatest, getUpdateState } from './updateCheck'
 
 const CACHE_KEY = 'update_check_cache'
-const DAY = 24 * 60 * 60 * 1000
 
 function seedCache(blob: Record<string, unknown>) {
   localStorage.setItem(CACHE_KEY, JSON.stringify(blob))
-}
-
-function readCacheRaw(): string | null {
-  return localStorage.getItem(CACHE_KEY)
 }
 
 /** 模拟 GitHub Releases API 响应 (tag_name 可空以触发 latest.json 兜底) */
@@ -56,81 +51,63 @@ describe('compareVersion', () => {
   })
 })
 
-describe('checkForUpdate', () => {
-  it('同版本 24h 内命中缓存, 不发网络请求', async () => {
+// v0.3.82 (用户 m46010): 二次开发版彻底停用上游 GitHub 更新检查。
+// 本组测试是这次改动的核心回归 —— 无论调用多少次/什么参数, 都不得发出任何网络请求。
+describe('上游更新检查已关闭 (v0.3.82)', () => {
+  it('checkForUpdate 不发起任何 fetch, 状态为 disabled', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    await checkForUpdate('0.3.82')
+
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(getUpdateState().status).toBe('disabled')
+    expect(getUpdateState().info).toBeNull()
+  })
+
+  it('force 也不发请求 (手动点检查更新同样被拦)', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    await checkForUpdate('0.3.82', { force: true })
+
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(getUpdateState().status).toBe('disabled')
+  })
+
+  it('已有 24h 缓存也不再回放 found (避免旧缓存亮 NEW 徽标)', async () => {
     seedCache({
-      current: '0.3.2', latest: '0.3.3', url: 'https://github.com/r/rel/9',
+      current: '0.3.82', latest: '9.9.9', url: 'https://github.com/r/rel/9',
       found: true, checkedAt: Date.now() - 1000,
     })
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
 
-    await checkForUpdate('0.3.2')
+    await checkForUpdate('0.3.82')
 
     expect(fetchMock).not.toHaveBeenCalled()
-    expect(getUpdateState().status).toBe('found')
-    expect(getUpdateState().info?.latest).toBe('0.3.3')
-    expect(getUpdateState().info?.url).toBe('https://github.com/r/rel/9')
+    expect(getUpdateState().status).toBe('disabled')
+    expect(getUpdateState().info).toBeNull()
   })
 
-  it('缓存过期后重新请求并回写缓存', async () => {
-    seedCache({
-      current: '0.3.2', latest: '0.3.3', url: 'u',
-      found: true, checkedAt: Date.now() - DAY - 1000,
-    })
-    vi.stubGlobal('fetch', mockFetchReleases('0.9.0'))
-
-    await checkForUpdate('0.3.2')
-
-    expect(getUpdateState().status).toBe('found')
-    expect(getUpdateState().info?.latest).toBe('0.9.0')
-    const cached = JSON.parse(readCacheRaw() ?? '{}')
-    expect(cached).toMatchObject({ current: '0.3.2', latest: '0.9.0', found: true })
+  it('状态为 disabled 时不会被当作 latest/found 处理', async () => {
+    await checkForUpdate('0.3.82')
+    expect(getUpdateState().status).not.toBe('found')
+    expect(getUpdateState().status).not.toBe('latest')
   })
+})
 
-  it('当前版本已是最新时状态为 latest', async () => {
-    vi.stubGlobal('fetch', mockFetchReleases('v0.3.2'))
+// ===== 以下为「上游更新检查尚未关闭时」的原有逻辑 =====
+// v0.3.82 起生产代码不再走这条路 (UPSTREAM_UPDATES_ENABLED=false),
+// 但实现原样保留, 单测直接打 fetchLatest / 内部逻辑, 保证将来恢复时不会退化。
+describe('fetchLatest (上游抓取逻辑保留)' , () => {
+  it('优先取 GitHub API 的 tag_name 与 html_url', async () => {
+    vi.stubGlobal('fetch', mockFetchReleases('v0.9.0'))
 
-    await checkForUpdate('0.3.2')
+    const info = await fetchLatest()
 
-    expect(getUpdateState().status).toBe('latest')
-  })
-
-  it('版本变化后缓存失效, 重新请求', async () => {
-    seedCache({
-      current: '0.3.1', latest: '0.3.2', url: 'u',
-      found: true, checkedAt: Date.now(),
-    })
-    const fetchMock = mockFetchReleases('0.3.2')
-    vi.stubGlobal('fetch', fetchMock)
-
-    await checkForUpdate('0.3.2') // 本地版本已升级, 与缓存的 current 不一致
-
-    expect(fetchMock).toHaveBeenCalled()
-    expect(getUpdateState().status).toBe('latest')
-  })
-
-  it('force 绕过新鲜缓存立即刷新', async () => {
-    seedCache({
-      current: '0.3.2', latest: '0.9.9', url: 'u',
-      found: true, checkedAt: Date.now(),
-    })
-    const fetchMock = mockFetchReleases('0.3.2')
-    vi.stubGlobal('fetch', fetchMock)
-
-    await checkForUpdate('0.3.2', { force: true })
-
-    expect(fetchMock).toHaveBeenCalled()
-    expect(getUpdateState().status).toBe('latest')
-  })
-
-  it('API 失败时状态 error 且不落缓存 (下次启动重试)', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, json: async () => ({}) })))
-
-    await checkForUpdate('0.3.2')
-
-    expect(getUpdateState().status).toBe('error')
-    expect(readCacheRaw()).toBeNull()
+    expect(info.latest).toBe('v0.9.0')
+    expect(info.url).toBe('https://github.com/r/rel/1')
   })
 
   it('GitHub API 字段为空时回退 latest.json 清单', async () => {
@@ -146,20 +123,16 @@ describe('checkForUpdate', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    await checkForUpdate('0.3.2')
+    const info = await fetchLatest()
 
-    expect(getUpdateState().status).toBe('found')
-    expect(getUpdateState().info?.latest).toBe('1.0.0')
-    expect(getUpdateState().info?.url).toBe('https://github.com/r/notes')
+    expect(info.latest).toBe('1.0.0')
+    expect(info.url).toBe('https://github.com/r/notes')
   })
 
-  it('版本未知时空操作 (不请求不落缓存)', async () => {
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
+  it('两个来源都拿不到版本号时抛错', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, json: async () => ({}) })))
 
-    await checkForUpdate('')
-
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(getUpdateState().status).not.toBe('checking')
+    await expect(fetchLatest()).rejects.toThrow('no release info')
   })
 })
+

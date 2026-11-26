@@ -25,6 +25,7 @@ import {
   xueqiuKeys,
   type XueqiuConfig,
   type XueqiuCubeBrief,
+  type XueqiuHolding,
   type XueqiuLoginState,
   type XueqiuOrderResult,
   type XueqiuProbeResult,
@@ -46,7 +47,8 @@ const STATUS_LABEL: Record<string, string> = {
 }
 
 function statusClass(status: string | null | undefined): string {
-  if (status === 'ok') return 'bg-success/10 text-success'
+  // 注意: tailwind.config.ts 没有 success 色, 绿色统一用 bear, 否则样式不生效。
+  if (status === 'ok') return 'bg-bear/10 text-bear'
   if (status === 'error') return 'bg-danger/10 text-danger'
   return 'bg-elevated text-muted'
 }
@@ -174,6 +176,76 @@ function positionChange(o: XueqiuOrderResult): {
   }
 }
 
+function HoldingsTable({
+  holdings,
+  source,
+  at,
+}: {
+  holdings: XueqiuHolding[]
+  source?: string | null
+  at?: string | null
+}) {
+  const rows = [...holdings].sort((a, b) => (b.weight ?? 0) - (a.weight ?? 0))
+  const total = rows.reduce((acc, r) => acc + (r.weight ?? 0), 0)
+  const cashPct = Math.max(0, 100 - total)
+  return (
+    <div className="mt-2 overflow-hidden rounded border border-border/60">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border/60 bg-elevated/40 px-2 py-1 text-[10px] text-muted">
+        <span className="text-secondary">组合当天持仓</span>
+        <span>· {rows.length} 只</span>
+        <span>· 股票 {total.toFixed(2)}%{cashPct >= 0.5 && <> / 现金 {cashPct.toFixed(2)}%</>}</span>
+        {source === 'none' && (
+          <span className="text-warning" title="雪球没给这个组合的完整持仓, 只能按调仓明细增量跟随">
+            · 雪球未给完整持仓
+          </span>
+        )}
+        {at && <span>· {at.replace('T', ' ')}</span>}
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-[11px]">
+          <thead className="bg-elevated/60 text-muted">
+            <tr>
+              <th className="px-2 py-1 text-left font-normal">股票</th>
+              <th className="px-2 py-1 text-left font-normal">行业</th>
+              <th className="px-2 py-1 text-right font-normal">权重</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((h, i) => (
+              <tr key={`${h.symbol}-${i}`} className="border-t border-border/40">
+                <td className="px-2 py-1">
+                  <span className="font-mono text-foreground">{h.symbol}</span>
+                  {h.name && <span className="ml-1.5 text-secondary">{h.name}</span>}
+                </td>
+                <td className="px-2 py-1 text-muted">{h.industry || '—'}</td>
+                <td className="px-2 py-1 text-right font-mono">{h.weight != null ? `${h.weight.toFixed(2)}%` : '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}
+
+/** 订单状态的人话标签 (v0.3.80, 用户 m44929 第二条: 要分清待成交/已成交/已取消)。 */
+function statusLabel(o: XueqiuOrderResult): { text: string; tone: string; title?: string } | null {
+  if (!o.ok) return null
+  if (o.dry_run) return { text: '演练未下单', tone: 'text-warning' }
+  const st = String(o.status ?? '').toLowerCase()
+  const tip = o.status_reason ?? undefined
+  if (st === 'filled') {
+    const when = o.filled_at ? ` · ${o.filled_at.replace('T', ' ').slice(5, 16)}` : ''
+    const px = o.fill_price != null ? ` · 成交价 ${o.fill_price}` : ''
+    return { text: `已成交${when}${px}`, tone: 'text-bear', title: tip }
+  }
+  if (st === 'pending') return { text: '待成交', tone: 'text-accent', title: tip ?? '已报单, 还没撮合' }
+  if (st === 'cancelled') return { text: '已撤单', tone: 'text-muted', title: tip }
+  if (st === 'expired') return { text: '已过期', tone: 'text-muted', title: tip ?? '当日未成交, 已作废' }
+  if (!st) return { text: '已下单', tone: 'text-secondary' }
+  return { text: st, tone: 'text-secondary', title: tip }
+}
+
 function OrderTable({
   orders,
   cubeName,
@@ -185,15 +257,32 @@ function OrderTable({
 }) {  if (!orders.length) {
     return <div className="px-2 py-2 text-[11px] text-muted">这次没有需要下的单</div>
   }
+  // v0.3.80 (用户 m44929 第三条): 当天可能有很多轮, 顶部给一句「买几笔 / 卖几笔」,
+  // 一眼就能确认这一天到底是买还是卖, 不用逐行数。
+  const buyCount = orders.filter((o) => o.side === 'buy').length
+  const sellCount = orders.length - buyCount
+  const buyAmount = orders
+    .filter((o) => o.side === 'buy')
+    .reduce((s, o) => s + (o.amount ?? (o.price != null ? o.qty * o.price : 0)), 0)
+  const sellAmount = orders
+    .filter((o) => o.side === 'sell')
+    .reduce((s, o) => s + (o.amount ?? (o.price != null ? o.qty * o.price : 0)), 0)
   return (
     <div className="overflow-x-auto">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2 pb-1 text-[10px] text-muted">
+        <span>当天共 {orders.length} 笔</span>
+        <span className="text-danger">买 {buyCount} 笔 · {money(buyAmount)}</span>
+        <span className="text-bear">卖 {sellCount} 笔 · {money(sellAmount)}</span>
+      </div>
       <table className="w-full text-[11px]">
         <thead className="bg-elevated/60 text-muted">
           <tr>
+            <th className="px-2 py-1 text-left font-normal">时间</th>
             <th className="px-2 py-1 text-left font-normal">股票</th>
             <th className="px-2 py-1 text-left font-normal">方向</th>
             <th className="px-2 py-1 text-right font-normal">股数</th>
             <th className="px-2 py-1 text-right font-normal">持仓变化</th>
+            <th className="px-2 py-1 text-right font-normal">组合动作</th>
             <th className="px-2 py-1 text-right font-normal">价格</th>
             <th className="px-2 py-1 text-right font-normal">金额</th>
             <th className="px-2 py-1 text-right font-normal">目标权重</th>
@@ -203,13 +292,25 @@ function OrderTable({
         <tbody>
           {orders.map((o, i) => (
             <tr key={`${o.symbol}-${o.side}-${i}`} className="border-t border-border/40">
+              {/* v0.3.80 (用户 m44929 第三条): 当天多轮跟单, 必须能看出每笔是哪一批。 */}
+              <td className="px-2 py-1 font-mono text-[10px] text-muted">
+                {o.placed_at ? String(o.placed_at).replace('T', ' ').slice(5, 16) : '—'}
+              </td>
               {/* v0.3.68 (用户 m40611 第二条): 代码 + 名称一起显示, 不再只有号码 */}
               <td className="px-2 py-1">
                 <span className="font-mono text-foreground">{o.symbol}</span>
                 {o.name && <span className="ml-1.5 text-secondary">{o.name}</span>}
               </td>
-              <td className={cn('px-2 py-1', o.side === 'buy' ? 'text-danger' : 'text-success')}>
-                {o.side === 'buy' ? '买入' : '卖出'}
+              {/* v0.3.80 (用户 m44929 第三条): 买卖用色块, 不再只靠一个字区分 */}
+              <td className="px-2 py-1">
+                <span
+                  className={cn(
+                    'rounded px-1.5 py-0.5 text-[10px] font-medium',
+                    o.side === 'buy' ? 'bg-danger/15 text-danger' : 'bg-bear/15 text-bear',
+                  )}
+                >
+                  {o.side === 'buy' ? '买入' : '卖出'}
+                </span>
               </td>
               <td className="px-2 py-1 text-right font-mono">{o.qty.toLocaleString('zh-CN')}</td>
               <td className="px-2 py-1 text-right">
@@ -224,6 +325,22 @@ function OrderTable({
                   )
                 })()}
               </td>
+              {/* v0.3.80 (用户 m44929 第三条): 组合这次对这只票的动作 — 一眼看出
+                  组合是在卖还是在买, 不用自己去雪球对照。 */}
+              <td className="px-2 py-1 text-right font-mono text-[10px]">
+                {o.combo_from != null && o.combo_to != null ? (
+                  <span
+                    /* 组合降权 = 在卖 → 绿(bear); 加仓 = 在买 → 红(danger)。
+                       tailwind.config.ts 里没有 success 色, 绿色统一用 bear。 */
+                    className={o.combo_to < o.combo_from ? 'text-bear' : 'text-danger'}
+                    title={`组合这次把 ${o.symbol} 从 ${o.combo_from}% 调到 ${o.combo_to}%`}
+                  >
+                    {o.combo_from}%→{o.combo_to}%
+                  </span>
+                ) : (
+                  <span className="text-muted">—</span>
+                )}
+              </td>
               <td className="px-2 py-1 text-right font-mono">
                 {o.price != null ? o.price.toFixed(o.price < 10 ? 3 : 2) : '—'}
               </td>
@@ -232,16 +349,21 @@ function OrderTable({
               </td>
               <td className="px-2 py-1 text-right font-mono">{o.weight != null ? `${o.weight.toFixed(2)}%` : '—'}</td>
               <td className="px-2 py-1">
-                {o.ok ? (
-                  <span
-                    className={o.dry_run ? 'text-warning' : 'text-success'}
-                    title={cubeName ? `${cubeName}${cubeSymbol ? ` (${cubeSymbol})` : ''} 触发` : undefined}
-                  >
-                    {o.dry_run ? '演练未下单' : o.status ?? '已下单'}
-                  </span>
-                ) : (
-                  <span className="text-danger">{o.error ?? '失败'}</span>
-                )}
+                {(() => {
+                  const st = statusLabel(o)
+                  if (!st) return <span className="text-danger">{o.error ?? '失败'}</span>
+                  const title = [
+                    o.status_reason ?? '',
+                    cubeName ? `${cubeName}${cubeSymbol ? ` (${cubeSymbol})` : ''} 触发` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                  return (
+                    <span className={st.tone} title={title || st.title || undefined}>
+                      {o.dry_run ? '演练未下单' : st.text}
+                    </span>
+                  )
+                })()}
               </td>
             </tr>
           ))}
@@ -728,6 +850,16 @@ function TargetCard({
         >
           {target.last_message}
         </div>
+      )}
+
+      {/* v0.3.79 (用户 m44475 第二条): 「雪球持仓显示的还不够详细, 应该还要有当天的持仓股」——
+          把组合当天完整持仓直接列出来, 不必先「跟一次」才看得到。 */}
+      {(target.last_holdings?.length ?? 0) > 0 && (
+        <HoldingsTable
+          holdings={target.last_holdings ?? []}
+          source={target.last_holdings_source}
+          at={target.last_holdings_at}
+        />
       )}
 
       {orders.length > 0 && (

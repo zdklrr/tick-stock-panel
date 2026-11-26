@@ -7,6 +7,12 @@
  * 检查失败不落缓存, 下次启动仍会重试, 但单次会话只静默检查一次。
  * 使用期间每小时静默复检一次 (silent+force): 新版本发布后最长 1 小时亮 NEW;
  * 复检失败不打掉已亮的 found 状态。
+ *
+ * v0.3.82 (用户 m46010): 本项目是上游 tick-stock-panel 的二次开发分支, 版本节奏与
+ * 改动内容都与上游无关 —— 继续比上游 Release 会误报「发现新版本」, 让人误以为可以直接
+ * 覆盖升级。故彻底停用上游检查: UPSTREAM_UPDATES_ENABLED = false 时**一个网络请求都不发**,
+ * 状态恒为 disabled, 界面上也不再出现检查按钮 / NEW 徽标 / 下载引导。
+ * 以后要恢复只需把该常量改回 true —— 下面的抓取与缓存逻辑原样保留。
  */
 import { useCallback, useEffect, useSyncExternalStore } from 'react'
 import { useVersion } from '@/lib/useSharedQueries'
@@ -17,7 +23,14 @@ const UPDATE_REPO = 'shy3130/tick-stock-panel'
 const CACHE_KEY = 'update_check_cache'
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000
 
-export type UpdateStatus = 'idle' | 'checking' | 'latest' | 'found' | 'error'
+/**
+ * 是否向上游 (GitHub Releases) 检查新版本。
+ *
+ * false = 本项目为二次开发版, 不联网比版本, 由维护者自行打包发布 (v0.3.82, 用户 m46010)。
+ */
+const UPSTREAM_UPDATES_ENABLED = false
+
+export type UpdateStatus = 'idle' | 'checking' | 'latest' | 'found' | 'error' | 'disabled'
 
 export interface UpdateInfo {
   latest: string
@@ -100,7 +113,10 @@ function writeCache(blob: CacheBlob): void {
 
 // 优先 api.github.com (官方带 CORS, 浏览器可直连; 未认证限额 60 次/时);
 // latest.json 清单 (release.yml 产物) 作兜底 — API 限流或字段变动时仍可取到版本号。
-async function fetchLatest(): Promise<UpdateInfo> {
+//
+// 注意 (v0.3.82): UPSTREAM_UPDATES_ENABLED=false 时本函数在生产代码里永远不会被调用,
+// 仅保留实现 + 单测覆盖, 以便将来恢复上游检查时逻辑仍然正确。
+export async function fetchLatest(): Promise<UpdateInfo> {
   let latest = ''
   let url = `https://github.com/${UPDATE_REPO}/releases/latest`
   const r = await fetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, {
@@ -132,6 +148,11 @@ export async function checkForUpdate(
   current: string,
   opts: { force?: boolean; silent?: boolean } = {},
 ): Promise<void> {
+  // 二次开发版: 不联网, 不发请求, 直接落 disabled (v0.3.82, 用户 m46010)
+  if (!UPSTREAM_UPDATES_ENABLED) {
+    setState({ status: 'disabled', info: null, checkedAt: 0 })
+    return
+  }
   const cur = current.trim()
   if (!cur || inFlight) return
   if (!opts.force) {
@@ -175,24 +196,27 @@ const HOURLY_MS = 60 * 60 * 1000
  * 版本号就绪后自动做一次静默检查 (每次会话最多一次);
  * 此后每小时静默复检 (silent+force 绕过 24h 缓存, 捕捉使用期间发布的新版本);
  * `check` 为手动入口, 绕过缓存立即刷新。
+ *
+ * v0.3.82: UPSTREAM_UPDATES_ENABLED=false 时不起定时器、不请求, 直接返回 disabled。
  */
 export function useUpdateCheck(): {
   status: UpdateStatus
   info: UpdateInfo | null
   checkedAt: number
   check: () => void
+  enabled: boolean
 } {
   const s = useSyncExternalStore(subscribe, getUpdateState)
   const { data: versionData } = useVersion()
   const current = (versionData?.version ?? '').trim()
   useEffect(() => {
-    if (!current || silentStarted) return
+    if (!UPSTREAM_UPDATES_ENABLED || !current || silentStarted) return
     silentStarted = true
     void checkForUpdate(current)
   }, [current])
   // 每小时复检: 模块级单例 (Layout 常驻持有; 多消费者不重复起定时器)
   useEffect(() => {
-    if (!current || hourlyStarted) return
+    if (!UPSTREAM_UPDATES_ENABLED || !current || hourlyStarted) return
     hourlyStarted = true
     const id = setInterval(() => {
       void checkForUpdate(current, { force: true, silent: true })
@@ -200,7 +224,14 @@ export function useUpdateCheck(): {
     return () => clearInterval(id)
   }, [current])
   const check = useCallback(() => {
+    if (!UPSTREAM_UPDATES_ENABLED) return
     void checkForUpdate(current, { force: true })
   }, [current])
-  return { status: s.status, info: s.info, checkedAt: s.checkedAt, check }
+  return {
+    status: UPSTREAM_UPDATES_ENABLED ? s.status : 'disabled',
+    info: UPSTREAM_UPDATES_ENABLED ? s.info : null,
+    checkedAt: s.checkedAt,
+    check,
+    enabled: UPSTREAM_UPDATES_ENABLED,
+  }
 }

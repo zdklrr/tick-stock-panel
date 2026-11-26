@@ -54,6 +54,11 @@ _IDLE_MAX_SLEEP = 1800
 #: 只用来给界面显示, 不参与任何请求 —— cookie 真伪由雪球接口说了算。
 _COOKIE_HINT_KEYS = ("xq_a_token", "xqat", "xq_is_login", "u", "xq_r_token")
 
+#: 当天跟单记录最多保留多少条 (v0.3.80, 用户 m44862)。间隔 60 秒时一天理论最多
+#: 240 轮, 每轮可能几十笔 —— 不封顶会把 target JSON 撑到没法读。200 条足够
+#: 覆盖任何真实组合的一天调仓量。
+_MAX_DAY_ORDERS = 200
+
 
 def _next_session_start(now: datetime) -> datetime:
     """严格晚于 now 的最近一个连续竞价开始时刻 (工作日 09:30 / 13:00)。
@@ -291,7 +296,9 @@ class XueqiuFollowService:
                 "last_message": message,
             }
             if orders is not None:
-                patch["last_orders"] = orders[:20]
+                patch["last_orders"], patch["last_orders_day"] = self._merge_day_orders(
+                    tid, orders
+                )
             saved = store.save_target(self.data_dir, tid, patch)
             # v0.3.68 (用户 m40611 第三条): 结果里带上「哪个组合 / 谁来的人」,
             # 前端「跟一次」的返回与跟单记录就不用再自己去反查 target。
@@ -311,6 +318,29 @@ class XueqiuFollowService:
             detail = client.cube_detail(cube)
         except XueqiuError as exc:
             return record("error", f"读取组合失败: {exc}")
+
+        # v0.3.79 (用户 m44475 第二条): 把「组合当天完整持仓」快照落到 target 上,
+        # 界面直接展示, 不必每次刷新都去打雪球接口 (限流很紧)。
+        # 放在这里而不是下单之后: 哪怕这次「无新调仓」「现金不足」也照样能看到
+        # 组合现在到底持了什么 —— 那正是用户抱怨的地方。
+        holdings_snapshot = detail.get("holdings") or []
+        if holdings_snapshot:
+            try:
+                store.save_target(self.data_dir, tid, {
+                    "last_holdings": [
+                        {
+                            "symbol": str(h.get("symbol") or "").upper(),
+                            "name": h.get("name"),
+                            "weight": float(h.get("weight") or 0.0),
+                            "industry": h.get("industry"),
+                        }
+                        for h in holdings_snapshot
+                    ],
+                    "last_holdings_source": detail.get("holdings_source"),
+                    "last_holdings_at": now_iso,
+                })
+            except Exception as exc:  # noqa: BLE001 — 快照只是展示增强
+                logger.info("雪球目标 %s 保存持仓快照失败: %s", tid, exc)
 
         rb_id = detail.get("last_success_rb_id") or detail.get("last_rb_id")
         # v0.3.72 (用户 m41668 第一条): 指纹要比「世代」—— 目标是删了重建的,
@@ -450,6 +480,60 @@ class XueqiuFollowService:
                     if not row.get("name") and fallback_names.get(sym):
                         row["name"] = fallback_names[sym]
 
+        # v0.3.80 (用户 m44929 第一条): 组合在卖、我们却在买 —— 根因是
+        # `plan_orders` 只看「目标权重 vs 当前持仓」, 看不出组合的**动作方向**。
+        # 实测 2026-11-24 龙归一当天: 组合把 000819 从 50.34% 清到 0、把 002086
+        # 从 48.05% 减到 1%, 而我们模拟盘当时还是空仓 (前一批单子收盘后才撮合),
+        # 于是算出「目标 1% - 持仓 0 = 买 1%」, 4 笔全是买入、一笔卖出都没有。
+        # 这里按 pending 窗口里每只票的 prev_weight -> target_weight 判断方向:
+        # 组合在降权(prev > target)而我们手上没有这只票时, 本次不许买。
+        no_buy: set[str] = set()
+        for reb in pending:
+            for trade in (reb.get("trades") or []):
+                sym = str(trade.get("symbol") or "").upper()
+                if not sym:
+                    continue
+                try:
+                    prev_w = float(trade.get("prev_weight") or 0.0)
+                    tgt_w = float(trade.get("target_weight") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if prev_w > tgt_w:
+                    no_buy.add(sym)
+                elif tgt_w > prev_w:
+                    no_buy.discard(sym)
+
+        # v0.3.81 (用户 m45323): 把**本账户已挂出、还没成交**的单量交给 planner。
+        # 雪球跟单用的是市价单, 下单当天不撮合, 所以下一轮读到的 `positions`
+        # 里这只票还是 0 股 —— 不带在途量的话每轮都会把同一只票再买一遍。
+        # 实测 2026-11-25 龙归一 603030 连挂 5 轮 (230900/229600/225900/…),
+        # 现金被自己挤空, 组合真正要的 301391 / 600576 反而永远「资金不足」。
+        # 排在最前面的一步: **组合已经不要的票, 挂着的买单先撤掉** —— 否则
+        # 那张单迟早会成交, 我们等于继续往组合已经清掉的票里加仓。
+        stale_buys = self._cancel_stale_buys(
+            account=account,
+            holdings=holdings,
+            no_buy=no_buy,
+            holdings_full=holdings_full,
+            tid=tid,
+        )
+        pending_buys: dict[str, int] = {}
+        pending_sells: dict[str, int] = {}
+        try:
+            for o in paper.load_orders(self.data_dir, account):
+                if str(o.get("status") or "") != "pending":
+                    continue
+                sym_o = str(o.get("symbol") or "").upper()
+                qty_o = int(o.get("qty") or 0)
+                if not sym_o or qty_o <= 0:
+                    continue
+                if str(o.get("side") or "") == "buy":
+                    pending_buys[sym_o] = pending_buys.get(sym_o, 0) + qty_o
+                else:
+                    pending_sells[sym_o] = pending_sells.get(sym_o, 0) + qty_o
+        except Exception as exc:  # noqa: BLE001 — 读不到在途单就退回老行为
+            logger.info("雪球目标 %s 读在途委托失败 (按无在途处理): %s", tid, exc)
+
         orders, warn = engine.plan_orders(
             self.data_dir,
             account_id=account,
@@ -461,6 +545,9 @@ class XueqiuFollowService:
             min_order_value=float(target.get("min_order_value") or 0.0),
             prices=resolved,
             only_symbols=only_symbols,
+            no_buy_symbols=no_buy,
+            pending_buys=pending_buys,
+            pending_sells=pending_sells,
         )
 
         # 卖出方向的名字来自「当前持仓」, 持仓里也可能没有名称 —— 再补一次。
@@ -471,6 +558,30 @@ class XueqiuFollowService:
                 sym = str(o.get("symbol") or "").upper()
                 if not o.get("name") and fallback_names.get(sym):
                     o["name"] = fallback_names[sym]
+
+        # v0.3.80 (用户 m44929 第三条): 跟单记录要能一眼看出「组合这次是买还是卖」。
+        # 把雪球调仓里这只票的 prev_weight -> target_weight 挂到每一单上, 界面
+        # 直接显示「组合 50.34% → 0%」, 就不会再出现「组合明明在卖、单子写着买」
+        # 却看不出谁对谁错的情况。
+        combo_from_to: dict[str, tuple[float, float]] = {}
+        for reb in pending:
+            for trade in (reb.get("trades") or []):
+                sym = str(trade.get("symbol") or "").upper()
+                if not sym:
+                    continue
+                try:
+                    combo_from_to[sym] = (
+                        float(trade.get("prev_weight") or 0.0),
+                        float(trade.get("target_weight") or 0.0),
+                    )
+                except (TypeError, ValueError):
+                    continue
+        for o in orders:
+            sym = str(o.get("symbol") or "").upper()
+            pair = combo_from_to.get(sym)
+            if pair:
+                o["combo_from"] = round(pair[0], 2)
+                o["combo_to"] = round(pair[1], 2)
 
         dry = bool(target.get("dry_run")) or bool(store.load_config(self.data_dir).get("dry_run"))
         results = engine.apply_orders(
@@ -605,7 +716,6 @@ class XueqiuFollowService:
         gap = int((_next_session_start(now) - now).total_seconds())
         return max(60, min(_IDLE_MAX_SLEEP, gap))
 
-
     def status(self) -> dict:
         cfg = store.load_config(self.data_dir)
         targets = store.list_targets(self.data_dir)
@@ -642,6 +752,124 @@ class XueqiuFollowService:
             "login": self.login_state(),
         }
 
+    def _cancel_stale_buys(
+        self,
+        *,
+        account: str,
+        holdings: list[dict],
+        no_buy: set[str],
+        holdings_full: bool,
+        tid: str,
+    ) -> list[str]:
+        """撤掉「组合已经不要了」的挂单买入 (v0.3.81, 用户 m45323)。
+
+        现场 (2026-11-25 龙归一 ZH3636516):
+          09:33 组合把 603030 从 55.09% 清到 0%, 但那一轮我们已经挂了
+          「买 603030 230900 股」的市价单; 市价单当天不撮合, 下一轮又挂一张……
+          到收盘 5 张买入单全成交, 账户反而持有 231400 股一个组合已经清掉的票。
+
+        `plan_orders` 只负责「这一轮该下什么单」, 管不了**上一轮已经挂出去的单**。
+        所以在这里补一刀: 组合当前目标里没有它 (或明确在降权) → 撤掉未成交的买单。
+
+        保守条件 (任一不满足就一律不动, 宁可留着让人看见):
+          1. 有完整持仓快照 (`holdings_full`) —— 只有这时才敢断言「组合不要它」;
+          2. 该票不在目标权重里, 或者在 `no_buy` 里 (组合这次在减/清);
+          3. 撤单失败只记日志, 不打断本次跟单。
+        """
+        if not holdings_full:
+            return []
+        wanted = {
+            str(h.get("symbol") or "").upper()
+            for h in holdings or []
+            if float(h.get("weight") or 0.0) > 0
+        }
+        try:
+            cand = paper.load_orders(self.data_dir, account)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("雪球目标 %s 读取委托失败 (不撤单): %s", tid, exc)
+            return []
+        stale: list[str] = []
+        for o in cand:
+            if str(o.get("status") or "") != "pending":
+                continue
+            if str(o.get("side") or "") != "buy":
+                continue
+            if str(o.get("source") or "") != "xueqiu":
+                # 只撤我们自己下的跟单, 手动单/策略单不碰
+                continue
+            sym = str(o.get("symbol") or "").upper()
+            if not sym:
+                continue
+            if sym in wanted and sym not in no_buy:
+                continue
+            oid = str(o.get("id") or "")
+            if not oid:
+                continue
+            try:
+                cancelled, err = paper.cancel_order(self.data_dir, oid, account)
+            except Exception as exc:  # noqa: BLE001
+                logger.info("雪球目标 %s 撤单 %s 异常: %s", tid, oid, exc)
+                continue
+            if err:
+                logger.info("雪球目标 %s 撤单 %s 失败: %s", tid, oid, err)
+                continue
+            if cancelled:
+                stale.append(sym)
+                logger.info(
+                    "雪球目标 %s 撤销组合已不要的买单 %s %s (状态改为 cancelled)",
+                    tid, oid, sym,
+                )
+        return stale
+
+    def _merge_day_orders(self, tid: str, orders: list) -> tuple[list, str]:
+        """把这一轮的订单**累加**到当天的记录上, 返回 (合并后的列表, 日期)。
+
+        v0.3.80 (用户 m44862「当天的跟单记录都会显示在界面里吧」):
+        原来 `record()` 写的是 `orders[:20]`, 也就是**整批覆盖** —— 一天跑多次
+        时前一次的单子会被后一次顶掉。实测 2026-11-24 龙归一账户 `acc_mwnbhtyrt`
+        当天有 5 笔雪球委托 (09:35 / 09:44 / 09:59 / 11:16 / 13:20), 而界面
+        「跟单记录」只剩最后 1 笔, 用户只能去模拟盘委托台账里翻。
+
+        现在的口径:
+          * 同一天内的多次执行**累加** (新的一批追加在末尾), 界面能看到当天全部;
+          * 跨自然日自动清空 (`last_orders_day` 与今天不同就只留今天这批);
+          * 最多保留 `_MAX_DAY_ORDERS` 条, 超出丢最旧的 —— 防止一天跑上百轮
+            (间隔 60 秒时理论最多 240 轮) 把 target JSON 撑爆;
+          * 同一批里重复的 symbol+side+qty+price 不重复追加 (防御性去重)。
+        """
+        today = market_time.cn_today().isoformat()
+        current = store.get_target(self.data_dir, tid) or {}
+        kept: list = []
+        day_mark = str(current.get("last_orders_day") or "")
+        # 老记录 (0.3.79 及以前) 没有 last_orders_day, 但 last_check_at 带日期 ——
+        # 用它判断那批是不是今天的, 免得升级后第一次跑就把今天的记录清空。
+        if not day_mark:
+            day_mark = str(current.get("last_check_at") or "")[:10]
+        if day_mark == today:
+            kept = [o for o in (current.get("last_orders") or []) if isinstance(o, dict)]
+
+        def key(row: dict) -> tuple:
+            return (
+                str(row.get("symbol") or "").upper(),
+                str(row.get("side") or ""),
+                row.get("qty"),
+                round(float(row.get("price") or 0.0), 4),
+            )
+
+        seen = {key(o) for o in kept}
+        for row in orders or []:
+            if not isinstance(row, dict):
+                continue
+            k = key(row)
+            if k in seen:
+                continue
+            seen.add(k)
+            kept.append(row)
+
+        if len(kept) > _MAX_DAY_ORDERS:
+            kept = kept[-_MAX_DAY_ORDERS:]
+        return kept, today
+
     def _enrich_last_orders(self, targets: list[dict]) -> None:
         """就地给 last_orders 补 name / amount (缺失才补, 已有值不动)。"""
         rows = [
@@ -652,6 +880,32 @@ class XueqiuFollowService:
         ]
         if not rows:
             return
+        # v0.3.80 (用户 m44929 第二条): 下单那一刻写进 last_orders 的 status 只是
+        # `pending`, 之后成交/撤单/过期都不会回写 —— 界面永远显示「pending」,
+        # 用户分不清是待成交、已成交还是已经取消。这里在读取时按订单号去模拟盘
+        # 台账取**当前**状态, 只改返回值, 不动磁盘。
+        # 账户在 target 上 (last_orders 的行里没有 account 字段)。
+        for t in targets:
+            acc = str(t.get("account") or "").strip()
+            for row in (t.get("last_orders") or []):
+                if not isinstance(row, dict):
+                    continue
+                oid = str(row.get("order_id") or "").strip()
+                if not oid or not acc:
+                    continue
+                try:
+                    live = paper.get_order(self.data_dir, oid, acc)
+                except Exception:  # noqa: BLE001
+                    live = None
+                if not isinstance(live, dict):
+                    continue
+                row["status"] = live.get("status") or row.get("status")
+                if live.get("filled_at"):
+                    row["filled_at"] = live.get("filled_at")
+                if live.get("fill_price") is not None:
+                    row["fill_price"] = live.get("fill_price")
+                if live.get("reason"):
+                    row["status_reason"] = live.get("reason")
         missing = [
             str(r.get("symbol") or "").upper()
             for r in rows

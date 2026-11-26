@@ -1,6 +1,285 @@
 # Tick Stock Panel (TSP) 桌面客户端 — 本机构建说明
 
-版本：**v0.3.78**（0.3.78 跟单记录新增持仓变化列）。
+版本：**v0.3.82**（0.3.82 关闭从 GitHub 获取自动更新（0.3.81 修龙归一三连；0.3.79 组合完整持仓））。
+
+## 2026-11-24：本机新建的账户与雪球跟单已同步到 NAS 923
+
+本机 exe 上新建了 2 个模拟盘账户 + 2 个雪球跟随目标，已用
+`_deploy/sync_to_923.py` 同步到 NAS 923（**1923 实例已因 NAS 内存不足下线，
+以后只维护 923**）：
+
+| 组合 | 代码 | 雪球用户 | 模拟盘账户 |
+| --- | --- | --- | --- |
+| 果上随缘20cm | ZH3259672 | 炼气期四层 | `acc_mwnnlio8o` 炼气期四层果上随缘20cm |
+| 无问西东 | ZH3498358 | 炼气期四层 | `acc_mwnnkswfr` 炼气期四层无问西东 |
+| 龙归一 | ZH3636516 | 木反玄 | `acc_mwnbhtyrt` 木反玄 |
+| 2026学习组合 | ZH3649385 | Cogisurge | `acc_mwt83umrc` Cogisurge |
+| 超额收益 | ZH3656719 | 只做超额收益 | `acc_mwt84zwwo` 只做超额收益 |
+
+同步内容：整个账户目录（含 `orders/` 委托台账）、`config.json`（含本机扫码登录
+得到的 cookie，NAS 上不用再单独登录）、全部 `targets/*.json`、`applied.json`
+（含 `born` 世代，避免「删了重建仍无新调仓」）。每个被覆盖的文件先备份成
+`.bak-<时间戳>`；只写这些路径，不碰其它账户、策略池、`preferences.json`、行情数据。
+
+同一组合在 NAS 与跟一次时，「持仓变化」列、股票名称、金额、决策依据都会与本机一致。
+
+## v0.3.82：不再从 GitHub 检查更新（二次开发版自行发版）
+
+**你提的**：「本项目把从 github 获取自动更新关闭了吧，因为我们是二次开发的，以后都是我们自己来修改更新软件」
+
+### 改了什么
+
+| 文件 | 改动 |
+| --- | --- |
+| `frontend/src/lib/updateCheck.ts` | 新增常量 `UPSTREAM_UPDATES_ENABLED = false`；`checkForUpdate()` 开头直接短路落 `disabled`（不发任何请求、不读不写缓存）；`useUpdateCheck()` 不再起每小时定时器，返回增 `enabled` 字段；`fetchLatest()` 保留实现并导出，仅供单测覆盖，生产永不调用 |
+| `frontend/src/pages/settings/About.tsx` | 设置-关于页的更新区块换成灰色徽标「已关闭上游更新检查 · 二次开发版自行发布」；「前往下载」「检查更新」按钮不再渲染 |
+| `frontend/src/lib/updateCheck.test.ts` | 删掉 7 个「会发网络请求」的旧用例，新增 4 例断言「不发请求且状态 disabled」+ 3 例只测 `fetchLatest` 的解析逻辑（保留将来恢复的能力） |
+| `frontend/src/components/Layout.tsx` | 无需改：侧栏 NEW 徽标判据是 `status === 'found'`，关闭后恒不出现 |
+
+### 效果
+
+- **完全不联网**：`api.github.com` 与 `releases/latest/download/latest.json` 两个端点已从构建产物里彻底消失（tree-shaking 移除，216 个 chunk 里零命中）。
+- 顶栏不再出现「发现新版本」的 NEW 徽标与小红点，启动时也不会再弹更新提示。
+- 设置 → 关于 页看到的是「已关闭上游更新检查 · 二次开发版自行发布」。
+
+### 怎么验证
+
+1. 打开 设置 → 关于，更新区块显示灰色「已关闭上游更新检查 · 二次开发版自行发布」，没有「检查更新」按钮。
+2. 顶栏/侧栏无 NEW 徽标（即便上游真有新 Release 也不会出现）。
+3. 想核对产物：静态包 `_internal/static/assets` 下的 js 里搜不到 `api.github.com`（当前 216 个文件全部为零命中）。
+
+### 附带清理：安装目录里的历史残留
+
+覆盖安装不会删旧文件，本机 `_internal/static/assets` 曾累积 **7853 个 js（跨 20 多个版本）**，其中 38 个旧 `Layout-*.js` 仍带 GitHub 端点。
+已清理 dist 之外的历史残留 **7637 个 / 117.5 MB**，安装目录现为 **216 个 js**，与本次构建产物完全一致（删前校验：dist 内 1939 条相对 import 全部自洽、绝对 `/assets/` 引用 0 处，删后重启页面正常）。
+
+## v0.3.81：组合清仓了我们却没卖、还反复买 —— 三个真 bug 修完
+
+用户反馈（2026-11-25）：「还是要检查一下雪球跟单的持仓，以及跟单记录，每个跟单都要仔细跟踪一下，我发现龙归一这个还是不对。」
+
+逐个目标核对后，**只有龙归一（ZH3636516）严重错位**，另外四个目标持仓与组合一致。查出来是三个 bug 叠加：
+
+### bug 1：同一只票每轮重复下单（最严重）
+
+龙归一的 603030（全筑股份）在 09:33 / 09:36 / 09:44 / 14:02 / 14:27 **连挂了 5 轮买单**：230900 → 229600 → 225900 → 25200 股。
+
+原因：雪球跟单用的是市价单，**下单当天不撮合**，所以下一轮读到的持仓里这只票还是 0 股 → 计划又算出「要买 N 股」→ 再挂一张。26 笔委托把现金挤到 48,680 元，组合真正想要的 301391（卡莱特）和 600576（祥源文旅）反而永远「资金不足」买不进。
+
+**修法**：`plan_orders` 新增 `pending_buys` / `pending_sells` 两个参数，把「本账户已挂出、还没成交」的单量算进到位量。卖出同理 —— 已经挂着的卖单要从可卖量里扣掉，不能重复卖。
+
+### bug 2：清仓被「最小下单金额」挡掉
+
+组合把 603030 从 55.09% 清到 0%，我们手里还剩 401 股 × 2.61 = **1,305 元**，低于 `min_order_value`（2,000 元）→ 这笔清仓被**静默跳过**。于是「组合已经不要了、账户还留着」，一直挂着。
+
+**修法**：清仓（目标权重 ≤ 0）**一律不受最小下单金额限制** —— 这也是既有的铁律「卖出不受任何择时/风险/门槛影响」。只有**减仓**才需要过最小金额门槛。
+
+### bug 3：组合已清掉的票，之前挂出去的买单照样会成交
+
+11-24 挂出的 5 张 603030 买单，当天收盘全部成交，账户反而持有 **231,400 股**一个组合早就清掉的票。
+
+**修法**：新增 `_cancel_stale_buys()`。在有完整持仓快照、且这只票不在组合目标里（或组合本次在降权）时，**主动撤掉**未成交的跟单买单。安全约束：
+
+- 只撤 `source=xueqiu` 的跟单，**手动单/策略单不碰**；
+- 没有完整持仓快照时**一律不撤**（不知道组合要不要它，宁可留着让人看见）；
+- 撤单失败只记日志，不打断本次跟单。
+
+### 实测验证
+
+修复后对龙归一跑真实数据：
+
+```
+组合持仓: 600576 祥源文旅 13.02% / 002861 瀛通通讯 30.57% / 301391 卡莱特 31.14%
+模拟盘:   002861 25300 股 / 603030 231400 股（组合已清）/ 688691 1500 股（组合已清）
+          现金 48,680.94  总资产 1,066,070.94
+
+修复前:  只买 301391 400 股、600576 1000 股 —— 一笔卖出都没有
+修复后:  sell 603030 500 股 @2.61 = 1,305 元   ← 清仓能卖出了
+         buy  301391 500 股 @54.9 = 27,450 元
+         buy  600576 200 股 @4.98 = 996 元
+         688691 因为 T+1（当天买入当天不能卖）本轮卖不了，属正常
+```
+
+### 改动的文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `backend/app/custom/xueqiu_follow/engine.py` | `plan_orders` 加 `pending_buys`/`pending_sells`；清仓跳过 `min_order_value`；卖出扣在途卖单 |
+| `backend/app/custom/xueqiu_follow/routes.py` | 读在途委托传给 planner；新增 `_cancel_stale_buys()` 撤组合已不要的买单 |
+| `backend/tests/test_xueqiu_swap_follow.py` | 新增 4 例（在途买入/在途卖出/清仓免门槛/减仓仍过门槛） |
+| `backend/tests/test_xueqiu_combo_direction.py` | 新增 5 例（撤废单 5 种场景） |
+
+### 怎么验证
+
+1. **看界面**：跟单记录里组合已清掉的票是否出现了卖出单（而不是只有买入）；
+2. **看现金**：不应该再出现「同一只票连续多轮买单把现金挤空」；
+3. **跑测试**：`pytest tests/test_xueqiu_swap_follow.py tests/test_xueqiu_combo_direction.py -q` → 35 passed；
+4. **总回归**：九雪球文件 173 passed + 模拟盘五文件 127 passed = 300 passed。
+
+### 顺手做的一件运维
+
+按你的要求删掉了 NAS 上的 **chromium 容器**（不用它，占 271 MB 内存 + 3.27 GB 镜像）。删除前已把 `docker inspect` 结果备份到 `_verify/chromium_inspect_backup.json`，需要时可以照原配置重建。删除后 NAS 可用内存从 2,629 MB 升到 2,717 MB，Swap 从 2,574 MB 降到 2,334 MB。
+
+## v0.3.80：跟单方向 / 状态 / 当天买卖都说清楚了
+
+### 一、修了一个真 bug：组合在卖，我们却在买
+
+现场（2026-11-24 龙归一 ZH3636516）：雪球当天连续减仓 ——
+`000819 岳阳兴长 50.34% → 0`、`002086 东方海洋 48.05% → 1%`；
+我们模拟盘当天 5 笔**全是买入**，一笔卖出都没有，还把 002086 从 108200 股「补」到 110600 股。
+
+根因：`plan_orders()` 只比「目标权重 vs 当前持仓」（`目标股数 - 已有股数`），
+**看不出组合的动作方向**。前一晚的单子收盘后才撮合（`positions.json` 的
+`updated_at` 是当天 15:36），所以早盘算的时候账户还是空仓 → 「目标 1% − 持仓 0
+= 买 1%」，凑巧过了 2000 元最小单 → 反向加仓。
+
+修法：按 pending 窗口里每只票 `prev_weight → target_weight` 判断方向，
+**组合在降权、而我们手上没有这只票 → 本次一律不买**（`no_buy_symbols`）。
+卖出完全不受影响。
+
+### 二、订单状态会刷新了
+
+原来 `last_orders` 里存的 `status` 是**下单那一刻**的 `pending`，
+之后成交 / 撤单 / 过期都不回写，界面永远显示「待成交」。
+
+现在读取时按订单号去模拟盘台账取**当前**状态：
+`待成交` / `已成交（带成交时间与成交价）` / `已撤单` / `已过期`。
+
+### 三、当天买卖一眼看清
+
+- 新增**时间**列（`MM-DD HH:MM`），当天多轮也看得出每笔是哪一批；
+- **方向**改成色块：买入红底、卖出绿底；
+- 新增**组合动作**列：显示 `50.34%→0%`（绿=组合在卖）或 `0%→30%`（红=组合在买）；
+- 表格顶部汇总：`当天共 N 笔 · 买 X 笔 · 卖 Y 笔`；
+- 跟单记录改为**按自然日累积**（`last_orders_day` 记日期，上限 200 条），
+  不再被后一次整批覆盖。
+
+### 改了哪些文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `backend/app/custom/xueqiu_follow/engine.py` | `plan_orders()` 加 `no_buy_symbols`；`apply_orders()` 每笔盖 `placed_at` |
+| `backend/app/custom/xueqiu_follow/routes.py` | 按 pending 窗口算 `no_buy`；订单挂 `combo_from/combo_to`；`_enrich_last_orders` 刷新状态；`_merge_day_orders` 当日累积 |
+| `backend/app/custom/xueqiu_follow/store.py` | `_TARGET_DEFAULT` 加 `last_orders_day` |
+| `frontend/src/custom/xueqiu/Page.tsx` | 时间列 / 方向色块 / 组合动作列 / 买卖汇总；`statusLabel` 四态 |
+| `frontend/src/custom/xueqiu/xueqiuClient.ts` | 类型加 `combo_from/combo_to/placed_at/status_reason/fill_price/filled_at` |
+| `backend/tests/test_xueqiu_combo_direction.py` | 新增 9 例回归 |
+
+### 怎么验证
+
+1. 打开雪球跟单页，跟单记录表应能看到 `时间`、`方向`（色块）、`组合动作` 三列，
+   表头上方有「当天共 N 笔 · 买 X 笔 · 卖 Y 笔」。
+2. 找一笔已成交的单，「结果」列应显示 `已成交 · 11-24 09:35 · 成交价 X`，
+   而不是「待成交」。
+3. 看 `组合动作` 列：若显示 `50.34%→0%`（绿），这一行的方向必须是**卖出**；
+   如果出现组合降权却买入，就是回归了。
+4. 真实数据复验：`python _verify\verify_0380_all.py`（10 项全 PASS）。
+
+## v0.3.79：组合「当天完整持仓」终于能拿到了 + 跟单页新增持仓面板
+
+**需求**（用户 m44475）：
+
+> 「1，我看雪球上的持仓历史中的变更，以及目前他的持仓跟我们项目中的雪球跟随的
+> 不一样，，模拟盘中用雪球跟随的持仓跟雪球上跟随的人的组合有的不一样。
+> 2，我觉得项目总的雪球持仓显示的还不够详细，应该还要有当天的持仓股，我看木反玄
+> 的龙归一组合有好几个股，但是雪球跟随总只显示一个，完善一下」
+
+### 真问题：5 个组合里 4 个拿不到持仓
+
+`/cubes/show.json` 对 `ZH3259672 果上随缘20cm` / `ZH3498358 无问西东` /
+`ZH3649385 2026学习组合` 把 `last_rebalancing` / `last_success_rebalancing` /
+`view_rebalancing` 三个字段**整段返回 null**（连采 10 轮都一样，不是抖动）。
+于是 `holdings` 恒为空 → 只能按调仓明细做增量跟随 → 组合里早就清掉的票会一直
+留在模拟盘里，永远对不齐。
+
+### 为什么登录后就能拿到了
+
+实测发现：**用户扫码登录之后**（cookie 里有 `xq_is_login`），
+`/cubes/rebalancing/current.json` 从「恒 `400 {"error_code":"10022"}`」
+变成 **200**，而且它的 `last_rb.holdings` **就是当天完整持仓**，
+每项还带股票名、权重、**行业**（`segment_name`）。
+
+所以 0.3.79 的取数顺序变成：
+
+```
+show.json 的 holdings（有就直接用，省一次请求）
+  ↓ 没有
+current.json 的 last_success_rb.holdings / last_rb.holdings（完整持仓）
+  ↓ 还是没有
+增量跟单（v0.3.77 的兜底，只动调仓明细里出现的票）
+```
+
+**铁律不变**：任何情况下都**不会**沿调仓链回溯（实测 200 步要 362 秒）。
+
+### 跟单页多了「组合当天持仓」面板
+
+每张组合卡片在「跟单记录」上方多一块：
+
+```
+组合当天持仓 · 4 只 · 股票 99.7% / 现金 0.3%          2026-11-24 16:31
+┌───────────────────────┬──────────┬────────┐
+│ 股票                   │ 行业      │ 权重    │
+├───────────────────────┼──────────┼────────┤
+│ 603030.SH 全筑股份      │ 建筑装饰  │ 53.15% │
+│ 001219.SZ 青岛食品      │ 食品饮料  │ 29.04% │
+│ 688691.SH 灿芯股份      │ 其他      │ 10.03% │
+│ 603324.SH 盛剑科技      │ 环保      │  7.78% │
+└───────────────────────┴──────────┴────────┘
+```
+
+- 按权重降序，一眼看出组合重仓什么；
+- 表头直接算出「股票 X% / 现金 Y%」，看组合是不是已经空仓；
+- 雪球那次没给持仓时，标题旁黄字提示「雪球未给完整持仓」，并**保留上一份快照**
+  （不会因为一次取数失败就把面板清空）。
+
+### 动了哪些文件
+
+| 文件 | 改了什么 |
+| --- | --- |
+| `backend/app/custom/xueqiu_follow/client.py` | 新增 `cube_current()` 走 `current.json` 取完整持仓；`_parse_holdings()` 每项加 `industry`；`cube_detail()` 在 `show.json` 无持仓时改调它，且**持仓与调仓号必须同源** |
+| `backend/app/custom/xueqiu_follow/store.py` | `_TARGET_DEFAULT` 新增 `last_holdings` / `last_holdings_source` / `last_holdings_at` |
+| `backend/app/custom/xueqiu_follow/routes.py` | `sync_target()` 把持仓快照落盘，**故意放在「无新调仓」判定之前**（哪怕这次没下单也要能看到组合持了什么） |
+| `frontend/src/custom/xueqiu/xueqiuClient.ts` | `XueqiuHolding` 加 `industry`；`XueqiuTarget` 加 `last_holdings` / `last_holdings_source` / `last_holdings_at` |
+| `frontend/src/custom/xueqiu/Page.tsx` | 新增 `HoldingsTable` 组件并挂到每张卡片 |
+| `backend/tests/test_xueqiu_current_holdings.py` | 新建，9 个用例 |
+
+### 怎么验证
+
+1. **后端取数**（真实雪球数据，5 个组合全部拿到持仓）：
+
+   ```
+   ZH3636516 龙归一      : source=show                 holdings=4
+   ZH3259672 果上随缘20cm: source=current:last_success_rb holdings=1
+   ZH3498358 无问西东    : source=current:last_success_rb holdings=1
+   ZH3649385 2026学习组合: source=current:last_success_rb holdings=1
+   ZH3656719 超额收益    : source=show                 holdings=1
+   ```
+
+   改动前是 4/5 为 `source=none`，现在是 5/5 都有持仓。
+
+2. **界面**：打开「雪球跟单」页，每张卡片在跟单记录上方应出现
+   「组合当天持仓 · N 只 · 股票 X% / 现金 Y%」表格，行内有行业中列。
+
+3. **单元测试**：
+
+   ```bash
+   cd G:\TSP\backend
+   set PYTHONPATH=G:\TSP\backend
+   .venv\Scripts\python.exe -m pytest tests\test_xueqiu_current_holdings.py -q
+   # 9 passed
+   ```
+
+### 一个必须说清楚的事：T+1 会挡住「立刻对齐」
+
+实测 5 个账户的持仓**全部是当天买入**（`lots[*].date == 2026-11-24`），
+A 股 T+1 规则下当天买入的票**当天不能卖**。所以：
+
+- 组合当天买、当天又换掉的票，模拟盘**当天卖不掉**，只能等下一个交易日；
+- 「模拟盘与组合不一致」在**同一个交易日内**是正常的（T+1 的必然结果），
+  下一个交易日会自动跟上。
+
+这不是 bug，也不能绕（绕过去就是假的 T+1）。
+
+**注意**：雪球跟单**只写模拟盘**，不碰实盘券商。
 
 ## v0.3.78：跟单记录能看出「清仓 / 减仓 / 加仓」（持仓变化列）
 
@@ -3657,3 +3936,6 @@ plan_entry_mode / plan_source` 五个字段；无计划显示 `--`。
 - WebView2 Runtime 156.0.4314.58 已安装（Windows 11），pywebview 走 EdgeChromium 后端。
 - 打包方式是 **onedir**（不是单文件 exe）——项目 `packaging/tsp.spec` 明确说明单文件每次解压到
   `_MEIxxxx` 会与 APScheduler/多线程冲突，所以保留 onedir。
+
+
+> 0.3.80 跟单方向/状态/当天买卖

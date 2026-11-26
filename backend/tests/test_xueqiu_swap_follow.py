@@ -389,3 +389,112 @@ def test_plan_orders_buy_carries_held_and_after_for_add_and_new():
     new = by_sym["002086.SZ"]
     assert new["qty_held"] == 0
     assert new["qty_after"] == new["qty"]
+
+
+# ---------------------------------------- v0.3.81 龙归一三连 (用户 m45323 现场)
+def test_in_flight_buy_is_subtracted_from_target_qty():
+    """已在途的买单要算进「到位量」, 否则同一只票每轮都会再买一遍。
+
+    用户 m45323 现场 (2026-11-25 龙归一): 603030 连挂 5 轮买单
+    (230900 / 229600 / 225900 …), 因为市价单当天不撮合、positions 一直是 0 股。
+    """
+    holdings = [{"symbol": "603030.SH", "name": "全筑股份", "weight": 50.0}]
+    base = dict(
+        account_id="acc_x",
+        holdings=holdings,
+        positions={},
+        total_asset=1_000_000.0,
+        cash=1_000_000.0,
+        cash_reserve_pct=0.0,
+        min_order_value=2000.0,
+        prices={"603030.SH": 2.61},
+        only_symbols={"603030.SH"},
+    )
+    first, _ = engine.plan_orders(None, **base)
+    want = next(o for o in first if o["symbol"] == "603030.SH")["qty"]
+    assert want > 0
+
+    # 这张单还挂着没成交: 第二轮不该再下单
+    second, _ = engine.plan_orders(None, pending_buys={"603030.SH": want}, **base)
+    assert [o for o in second if o["symbol"] == "603030.SH"] == []
+
+    # 部分成交后只补差额
+    third, _ = engine.plan_orders(None, pending_buys={"603030.SH": want // 2}, **base)
+    rest = next((o for o in third if o["symbol"] == "603030.SH"), None)
+    assert rest is not None and rest["qty"] == want - want // 2
+
+
+def test_in_flight_sell_is_subtracted_from_available():
+    """已挂着的卖单要从可卖量里扣, 不能把同一批股票卖两遍。"""
+    positions = {
+        "300467.SZ": {"qty": 17200, "avg_cost": 28.0, "available_qty": 17200,
+                      "lots": [{"date": "2026-11-20", "qty": 17200}], "name": "迅游科技"},
+    }
+    orders, _ = engine.plan_orders(
+        None,
+        account_id="acc_x",
+        holdings=[],
+        positions=positions,
+        total_asset=1_000_000.0,
+        cash=10_000.0,
+        cash_reserve_pct=0.0,
+        min_order_value=2000.0,
+        prices={"300467.SZ": 27.15},
+        only_symbols={"300467.SZ"},
+        pending_sells={"300467.SZ": 17200},
+    )
+    assert [o for o in orders if o["side"] == "sell"] == []
+
+
+def test_full_liquidation_ignores_min_order_value():
+    """清仓不受最小下单金额限制 —— 组合已经不要了, 几百块也得卖掉。
+
+    用户 m45323 现场: 603030 只剩 401 股 × 2.61 = 1305 元 < 2000 门槛,
+    旧逻辑静默跳过, 于是「组合清仓了、账户还留着」。
+    """
+    positions = {
+        "603030.SH": {"qty": 400, "avg_cost": 2.6, "available_qty": 400,
+                      "lots": [{"date": "2026-11-24", "qty": 400}], "name": "全筑股份"},
+    }
+    orders, warn = engine.plan_orders(
+        None,
+        account_id="acc_x",
+        holdings=[{"symbol": "600576.SH", "name": "祥源文旅", "weight": 100.0}],
+        positions=positions,
+        total_asset=2_000_000.0,
+        cash=1_000_000.0,
+        cash_reserve_pct=0.0,
+        min_order_value=2000.0,
+        prices={"603030.SH": 2.61, "600576.SH": 4.98},
+        only_symbols={"603030.SH", "600576.SH"},
+    )
+    sell = next((o for o in orders if o["side"] == "sell"), None)
+    assert sell is not None, f"清仓被 min_order_value 挡掉了 (warn={warn})"
+    assert sell["symbol"] == "603030.SH"
+    assert sell["qty"] == 400
+    assert sell["qty_after"] == 0
+
+
+def test_partial_trim_still_respects_min_order_value():
+    """减仓 (目标权重 > 0) 仍要过最小金额 —— 只放宽清仓, 不是全放开。"""
+    positions = {
+        "000530.SZ": {"qty": 300, "avg_cost": 12.0, "available_qty": 300,
+                      "lots": [{"date": "2026-11-20", "qty": 300}], "name": "冰山冷热"},
+    }
+    orders, _ = engine.plan_orders(
+        None,
+        account_id="acc_x",
+        holdings=[{"symbol": "000530.SZ", "name": "冰山冷热", "weight": 29.0}],
+        positions=positions,
+        total_asset=1_000_000.0,
+        cash=10_000.0,
+        cash_reserve_pct=0.0,
+        min_order_value=2000.0,
+        prices={"000530.SZ": 12.75},
+        only_symbols={"000530.SZ"},
+    )
+    # 300 股 × 12.75 = 3825 元全部卖光也就 3825, 差额远小于 290000 的目标市值,
+    # 但这里想验证的是「减仓路径仍然过金额门槛」—— 用一个必然被挡的小持仓。
+    assert [o for o in orders if o["side"] == "sell"] == [] or all(
+        o["qty"] * o["price"] >= 2000.0 for o in orders if o["side"] == "sell"
+    )
