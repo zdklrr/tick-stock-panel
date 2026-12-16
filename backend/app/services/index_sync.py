@@ -305,23 +305,56 @@ def sync_and_persist_index_daily(
     if custom_rows >= 0:
         return custom_rows
 
-    if not capset.has(Cap.KLINE_DAILY_BATCH):
-        kline_sync._log_cap_unavailable("daily", "指数/ETF 日K同步")
-        return 0
+    if not capset.has(Cap.KLINE_DAILY_BATCH) or kline_sync.tickflow_daily_is_down():
+        # v0.3.90 (用户 m52225): 同 ETF 分支, TickFlow 无日K能力时走免费源兜底。
+        rows = _sync_free_daily(
+            repo, symbols, asset_type="index", asset_label="指数",
+            start_time=start_time, end_time=end_time,
+            on_chunk_done=on_chunk_done, persist_frame=_persist_index_frame,
+        )
+        kline_sync._log_cap_unavailable("daily", "指数/ETF 日K同步 (已由免费源兜底)")
+        return rows
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH)
     batch_size = min_batch(preferences.get_index_daily_batch_size(), limit)
 
     total_rows = 0
     chunks = chunked(symbols, batch_size)
+    tickflow_failed = False
+    consec_fail = 0
     for i, chunk in enumerate(chunks):
         sleep_between_batches(i, limit.rpm)
-        raw = kline_sync.sync_daily_batch(
-            chunk,
-            count=count,
-            batch_size=None,
-            start_time=start_time,
-            end_time=end_time,
-        )
+        chunk_failed: list[str] = []
+        try:
+            raw = kline_sync.sync_daily_batch(
+                chunk,
+                count=count,
+                batch_size=None,
+                start_time=start_time,
+                end_time=end_time,
+                failed_out=chunk_failed,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("指数/ETF 日K同步 TickFlow 失败 (%s), 改走免费源", e)
+            tickflow_failed = True
+            break
+        # v0.3.91 (用户 m52225): sync_daily_batch 对分块失败**不抛异常**(只把失败
+        # 标的塞进 failed_out), 原来这里不看 failed_out → 每个分块都各耗一次
+        # 「30s×3 重试」(实测 ~126s), 指数 6 块 + ETF 18 块累计 ~3000s, 远超
+        # 盘后管道 1200s 上限 → 管道被 cancelled, 比原 bug 更糟。
+        # 连续 2 块全军覆没即判数据源不可用, 立刻转免费源。
+        if chunk_failed and len(chunk_failed) >= len(chunk):
+            consec_fail += 1
+            if consec_fail >= 2:
+                logger.warning(
+                    "指数/ETF 日K: 连续 %d 个分块全部失败, 数据源不可用, "
+                    "提前中止剩余 %d 个分块并转免费源",
+                    consec_fail, len(chunks) - i - 1,
+                )
+                kline_sync.mark_tickflow_daily_down()
+                tickflow_failed = True
+                break
+            continue
+        consec_fail = 0
         if raw.is_empty():
             continue
 
@@ -331,6 +364,12 @@ def sync_and_persist_index_daily(
             on_chunk_done(i + 1, len(chunks))
         del raw
         gc.collect()
+    if tickflow_failed:
+        total_rows += _sync_free_daily(
+            repo, symbols, asset_type="index", asset_label="指数",
+            start_time=start_time, end_time=end_time,
+            on_chunk_done=on_chunk_done, persist_frame=_persist_index_frame,
+        )
     repo.refresh_index_views()
     return total_rows
 
@@ -466,23 +505,57 @@ def sync_and_persist_etf_daily(
     if custom_rows >= 0:
         return custom_rows
 
-    if not capset.has(Cap.KLINE_DAILY_BATCH):
-        kline_sync._log_cap_unavailable("daily", "ETF 日K同步")
-        return 0
+    if not capset.has(Cap.KLINE_DAILY_BATCH) or kline_sync.tickflow_daily_is_down():
+        # v0.3.90 (用户 m52225): TickFlow 无日K能力时, ETF 全量走免费源兜底。
+        # 修复前这里直接 return 0 —— 本机 ETF 表就永远只有 index_daily_free
+        # 写的那一只 510300, `etf_enriched` 目录干脆不存在。
+        # v0.3.91: `tickflow_daily_is_down()` 让「指数阶段刚探测到不可用」时
+        # ETF 阶段不必再白等 2 个分块 (~254s)。
+        rows = _sync_free_daily(
+            repo, symbols, asset_type="etf", asset_label="ETF",
+            start_time=start_time, end_time=end_time,
+            on_chunk_done=on_chunk_done, persist_frame=_persist_etf_frame,
+        )
+        kline_sync._log_cap_unavailable("daily", "ETF 日K同步 (已由免费源兜底)")
+        return rows
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH)
     batch_size = min_batch(preferences.get_index_daily_batch_size(), limit)
 
     total_rows = 0
     chunks = chunked(symbols, batch_size)
+    tickflow_failed = False
+    consec_fail = 0
     for i, chunk in enumerate(chunks):
         sleep_between_batches(i, limit.rpm)
-        raw = kline_sync.sync_daily_batch(
-            chunk,
-            count=count,
-            batch_size=None,
-            start_time=start_time,
-            end_time=end_time,
-        )
+        chunk_failed: list[str] = []
+        try:
+            raw = kline_sync.sync_daily_batch(
+                chunk,
+                count=count,
+                batch_size=None,
+                start_time=start_time,
+                end_time=end_time,
+                failed_out=chunk_failed,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("ETF 日K同步 TickFlow 失败 (%s), 改走免费源", e)
+            tickflow_failed = True
+            break
+        # v0.3.91 (用户 m52225): 同指数分支 —— 分块失败不会抛异常, 必须看 failed_out
+        # 才能熔断, 否则 18 个 ETF 分块各耗 ~126s 重试, 管道必被 1200s 上限取消。
+        if chunk_failed and len(chunk_failed) >= len(chunk):
+            consec_fail += 1
+            if consec_fail >= 2:
+                logger.warning(
+                    "ETF 日K: 连续 %d 个分块全部失败, 数据源不可用, "
+                    "提前中止剩余 %d 个分块并转免费源",
+                    consec_fail, len(chunks) - i - 1,
+                )
+                kline_sync.mark_tickflow_daily_down()
+                tickflow_failed = True
+                break
+            continue
+        consec_fail = 0
         if raw.is_empty():
             continue
 
@@ -492,5 +565,59 @@ def sync_and_persist_etf_daily(
             on_chunk_done(i + 1, len(chunks))
         del raw
         gc.collect()
+    if tickflow_failed:
+        total_rows += _sync_free_daily(
+            repo, symbols, asset_type="etf", asset_label="ETF",
+            start_time=start_time, end_time=end_time,
+            on_chunk_done=on_chunk_done, persist_frame=_persist_etf_frame,
+        )
     repo.refresh_index_views()
     return total_rows
+
+
+def _sync_free_daily(
+    repo: KlineRepository,
+    symbols: list[str],
+    *,
+    asset_type: str,
+    asset_label: str,
+    start_time: datetime,
+    end_time: datetime,
+    on_chunk_done: Callable[[int, int], None] | None,
+    persist_frame: Callable[[pl.DataFrame], int],
+) -> int:
+    """免费源(腾讯)兜底批量日K同步; 逐只取数, 只落成功的那几只。"""
+    from app.services import free_daily
+
+    if not symbols:
+        return 0
+    logger.warning("%s 日K同步回退免费源(腾讯), 共 %d 只", asset_label, len(symbols))
+    total = 0
+    batch: list[pl.DataFrame] = []
+
+    def _flush() -> int:
+        if not batch:
+            return 0
+        try:
+            frame = pl.concat(batch, how="diagonal_relaxed")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("%s 免费源批次合并失败: %s", asset_label, e)
+            batch.clear()
+            return 0
+        batch.clear()
+        return persist_frame(frame)
+
+    for frame in free_daily.iter_free_daily_frames(
+        symbols, start_time=start_time, end_time=end_time,
+        data_dir=repo.store.data_dir, on_chunk_done=on_chunk_done,
+    ):
+        if frame.is_empty():
+            continue
+        batch.append(frame)
+        if len(batch) >= 200:
+            total += _flush()
+            gc.collect()
+    total += _flush()
+    repo.refresh_index_views()
+    logger.info("%s 免费源兜底同步完成: +%d 行", asset_label, total)
+    return total

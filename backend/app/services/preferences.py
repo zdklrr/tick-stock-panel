@@ -126,7 +126,23 @@ def set_realtime_quote_interval(interval: float) -> float:
 
 
 def get_minute_sync_enabled() -> bool:
-    return load().get("minute_sync_enabled", False)
+    """盘后分钟K同步开关。
+
+    v0.3.100 (用户 m05435「为啥会都缺少分钟线, 需要能及时更新」) 默认值由 False
+    改为 True。原因有两条实测证据:
+    1. 默认关闭时这个开关没有任何提示, 用户的 preferences.json 里根本没有
+       minute_sync_enabled 这个键 —— 于是盘后 Step 2.5 每天只打一行
+       `sync_minute skipped: user disabled`, 一天都没同步过;
+    2. 自 v0.3.99 起涨跌停排板判定优先用分钟线 (`paper._minute_board_opened`),
+       分钟K残缺时该判定退回「当日日线有没有开过板」的粗口径 —— 正是用户抱怨的
+       「收盘后按板价强行入账」。也就是说分钟K 现在是账务口径的依赖项, 不再是
+       可有可无的可选同步。
+    显式写过 False 的用户仍然尊重其选择 (key 存在就以用户为准)。
+    """
+    data = load()
+    if "minute_sync_enabled" in data:
+        return bool(data["minute_sync_enabled"])
+    return True
 
 
 def get_minute_intraday_refresh() -> bool:
@@ -407,6 +423,128 @@ def get_depth5_data_provider() -> str:
 def get_realtime_data_provider() -> str:
     provider = str(load().get("realtime_data_provider", "tickflow") or "tickflow").lower()
     return _validated_provider(provider, "realtime_data_provider")
+
+
+# ===== 数据源主备链 (用户 m14169: 主源失败自动切换备用免费源) =====
+_FALLBACK_FIELDS = ("realtime_data_provider", "daily_data_provider")
+_FALLBACK_DATASETS = {
+    "realtime_data_provider": "realtime",
+    "daily_data_provider": "daily",
+}
+_DEFAULT_DATA_SOURCE_FALLBACKS: dict[str, list[str]] = {
+    field: ["tencent", "sina"] for field in _FALLBACK_FIELDS
+}
+_MAX_FALLBACKS_PER_FIELD = 4
+
+
+def _registered_dataset_providers(dataset: str) -> set[str]:
+    """已加载且声明了 dataset 的源名 (tickflow 内置恒支持两类数据集)。"""
+    try:
+        from app.data_providers import custom as custom_sources
+
+        registered = set(custom_sources.names())
+        status = {
+            str(p.get("name", "")).lower(): p
+            for p in custom_sources.list_plugins()
+        }
+    except Exception as e:  # noqa: BLE001
+        logger.debug("读取已注册数据源失败(dataset=%s): %s", dataset, e)
+        return {"tickflow"}
+
+    names: set[str] = set()
+    for candidate in registered | {"tickflow"}:
+        name = str(candidate).strip().lower()
+        if not name:
+            continue
+        item = status.get(name)
+        if item is not None and item.get("pending_remove"):
+            continue
+        if name == "tickflow" or custom_sources.provider_has_dataset(name, dataset):
+            names.add(name)
+    return names
+
+
+def _dedupe(values) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for value in values or []:
+        if not isinstance(value, str):
+            continue
+        text = value.strip().lower()
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def get_data_source_fallbacks() -> dict[str, list[str]]:
+    """读取备用源配置; 非法值静默丢弃, 只保留已注册且声明对应数据集的源。"""
+    stored = load().get("data_source_fallbacks")
+    if not isinstance(stored, dict):
+        stored = {}
+    allowed = {
+        field: _registered_dataset_providers(_FALLBACK_DATASETS[field])
+        for field in _FALLBACK_FIELDS
+    }
+    result: dict[str, list[str]] = {}
+    for field in _FALLBACK_FIELDS:
+        values = stored.get(field)
+        if not isinstance(values, list):
+            values = _DEFAULT_DATA_SOURCE_FALLBACKS[field]
+        result[field] = [
+            v for v in _dedupe(values)
+            if v in allowed[field]
+        ][:_MAX_FALLBACKS_PER_FIELD]
+    return result
+
+
+def set_data_source_fallbacks(fallbacks: dict[str, list[str]]) -> dict[str, list[str]]:
+    """规范化并保存备用源配置 (只接受两类字段, list[str] 长度<=4, 白名单过滤)。"""
+    raw = fallbacks if isinstance(fallbacks, dict) else {}
+    allowed = _allowed_data_providers()
+    cleaned: dict[str, list[str]] = {}
+    for field in _FALLBACK_FIELDS:
+        values = raw.get(field)
+        if not isinstance(values, list):
+            cleaned[field] = []
+            continue
+        cleaned[field] = [
+            v for v in _dedupe(values[:_MAX_FALLBACKS_PER_FIELD])
+            if v in allowed
+        ][:_MAX_FALLBACKS_PER_FIELD]
+    save({"data_source_fallbacks": cleaned})
+    return cleaned
+
+
+def resolve_provider_chain(field: str) -> list[str]:
+    """[主源, *备用源, tickflow], 去重并按能力过滤; tickflow 恒在末尾。"""
+    if field not in _FALLBACK_FIELDS:
+        return ["tickflow"]
+    dataset = _FALLBACK_DATASETS[field]
+    allowed = _registered_dataset_providers(dataset)
+    if field == "realtime_data_provider":
+        primary = get_realtime_data_provider()
+    else:
+        primary = get_daily_data_provider()
+    # 主源为内置 tickflow 且用户未显式配置备用源时不做自动展开:
+    # 默认备用是 tencent/sina, 展开后 tickflow 被挪到链尾、又被取数链排除,
+    # 导致"选了 tickflow 反而走 tencent"颠倒用户选择 (扩大回归 17+1 失败根因)。
+    # 用户显式配置过 data_source_fallbacks 时仍按契约展开, 保持兼容性。
+    stored = load().get("data_source_fallbacks")
+    explicit_configured = isinstance(stored, dict)
+    if primary == "tickflow" and not explicit_configured:
+        return ["tickflow"]
+    # 链首始终保留主源: 即使主源当前不在 allowed (插件被删/未声明数据集),
+    # 也必须让取数链走自定义源分支后"保留行情不回退 tickflow"。若直接丢弃,
+    # 链会退化成 ["tickflow"] 而隐式回退内置源, 违背既有契约。
+    chain = [primary]
+    for provider in get_data_source_fallbacks().get(field, []):
+        if provider in allowed and provider not in chain:
+            chain.append(provider)
+    if "tickflow" in chain:
+        chain.remove("tickflow")
+    chain.append("tickflow")
+    return chain
 
 
 def get_financial_provider() -> str:
@@ -765,7 +903,7 @@ def set_depth_finalize_time(hour: int, minute: int) -> dict:
 
 # 监控与复盘共用的外部推送渠道白名单。
 # 多选: 不推送 = 空数组, 而非 'none'
-PUSH_CHANNELS = {"feishu", "wecom", "custom", "email"}
+PUSH_CHANNELS = {"feishu", "wecom", "custom", "email", "dingtalk", "telegram", "pushplus", "qqbot"}
 
 
 def get_review_schedule() -> dict:
@@ -1201,6 +1339,110 @@ def set_wecom_bot_enabled(enabled: bool) -> bool:
     """保存智能机器人启用状态。"""
     save({"wecom_bot_enabled": bool(enabled)})
     return get_wecom_bot_enabled()
+
+
+# ===== 新增外部推送渠道: 钉钉 / Telegram / PushPlus(微信) / QQ(OneBot) =====
+
+
+def get_dingtalk_webhook_url() -> str:
+    """钉钉群机器人 Webhook 地址。"""
+    return str(load().get("dingtalk_webhook_url") or "")
+
+
+def set_dingtalk_webhook_url(url: str) -> str:
+    """保存钉钉 Webhook 地址。传入空串表示清空配置。"""
+    save({"dingtalk_webhook_url": str(url or "").strip()})
+    return get_dingtalk_webhook_url()
+
+
+def get_dingtalk_webhook_secret() -> str:
+    """钉钉群机器人加签密钥 (启用「加签」时必填, 留空表示不验签)。"""
+    return str(load().get("dingtalk_webhook_secret") or "")
+
+
+def set_dingtalk_webhook_secret(secret: str) -> str:
+    """保存钉钉加签密钥。传入空串表示不加签。"""
+    save({"dingtalk_webhook_secret": str(secret or "").strip()})
+    return get_dingtalk_webhook_secret()
+
+
+def get_telegram_bot_token() -> str:
+    """Telegram Bot Token。"""
+    return str(load().get("telegram_bot_token") or "")
+
+
+def set_telegram_bot_token(token: str) -> str:
+    """保存 Telegram Bot Token。传入空串表示清空配置。"""
+    save({"telegram_bot_token": str(token or "").strip()})
+    return get_telegram_bot_token()
+
+
+def get_telegram_chat_id() -> str:
+    """Telegram 目标会话 ID (用户/群组/频道)。"""
+    return str(load().get("telegram_chat_id") or "")
+
+
+def set_telegram_chat_id(chat_id: str) -> str:
+    """保存 Telegram Chat ID。传入空串表示清空配置。"""
+    save({"telegram_chat_id": str(chat_id or "").strip()})
+    return get_telegram_chat_id()
+
+
+def get_pushplus_token() -> str:
+    """PushPlus (微信推送) token。"""
+    return str(load().get("pushplus_token") or "")
+
+
+def set_pushplus_token(token: str) -> str:
+    """保存 PushPlus token。传入空串表示清空配置。"""
+    save({"pushplus_token": str(token or "").strip()})
+    return get_pushplus_token()
+
+
+def get_qqbot_endpoint() -> str:
+    """QQ OneBot v11 HTTP API 根地址 (如 http://127.0.0.1:3000)。"""
+    return str(load().get("qqbot_endpoint") or "")
+
+
+def set_qqbot_endpoint(endpoint: str) -> str:
+    """保存 QQ OneBot 端点地址。传入空串表示清空配置。"""
+    save({"qqbot_endpoint": str(endpoint or "").strip().rstrip("/")})
+    return get_qqbot_endpoint()
+
+
+def get_qqbot_token() -> str:
+    """QQ OneBot HTTP API 访问令牌 (可选)。"""
+    return str(load().get("qqbot_token") or "")
+
+
+def set_qqbot_token(token: str) -> str:
+    """保存 QQ OneBot 访问令牌。传入空串表示不带鉴权头。"""
+    save({"qqbot_token": str(token or "").strip()})
+    return get_qqbot_token()
+
+
+def get_qqbot_target_type() -> str:
+    """QQ 推送目标类型: group=群聊 / private=私聊。"""
+    value = str(load().get("qqbot_target_type") or "group")
+    return value if value in ("group", "private") else "group"
+
+
+def set_qqbot_target_type(target_type: str) -> str:
+    """保存 QQ 推送目标类型, 非法值回退 group。"""
+    value = target_type if target_type in ("group", "private") else "group"
+    save({"qqbot_target_type": value})
+    return value
+
+
+def get_qqbot_target_id() -> str:
+    """QQ 推送目标 ID (群号或 QQ 号)。"""
+    return str(load().get("qqbot_target_id") or "")
+
+
+def set_qqbot_target_id(target_id: str) -> str:
+    """保存 QQ 推送目标 ID。传入空串表示清空配置。"""
+    save({"qqbot_target_id": str(target_id or "").strip()})
+    return get_qqbot_target_id()
 
 
 

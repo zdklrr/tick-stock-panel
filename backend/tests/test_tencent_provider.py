@@ -455,7 +455,7 @@ def test_capabilities_declared() -> None:
     provider = TencentProvider()
     assert provider.name == "tencent"
     assert provider.builtin is True
-    assert set(provider.config.datasets) == {"realtime", "depth5"}
+    assert set(provider.config.datasets) == {"realtime", "daily", "depth5"}
 
 
 def test_availability_never_raises() -> None:
@@ -500,9 +500,9 @@ def test_test_dataset_reports_client_error() -> None:
 
 
 def test_test_dataset_unsupported() -> None:
-    result = TencentProvider().test_dataset("daily")
+    result = TencentProvider().test_dataset("financial")
     assert result["rows"] == 0
-    assert "daily" in result["error"]
+    assert "financial" in result["error"]
 
 
 # ===== 全市场标的池 =====

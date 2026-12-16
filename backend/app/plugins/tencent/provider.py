@@ -2,6 +2,7 @@
 
 实现数据集:
   - realtime   全市场快照: 本地维表(个股 + ETF) ∪ 自选 → 80 只/批批量拉取
+  - daily      日K备用源: 免费腾讯 newfqkline, 复用 free_daily 逐只取数(8 路并发)
   - depth5     同一快照自带的买卖五档 (批量接口, 不额外请求)
 
 字段口径 (按 "~" 分割, 0-based; 2026-11 实测, 个股/ETF/指数/北交所布局一致):
@@ -25,6 +26,7 @@ import contextlib
 import logging
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -37,7 +39,7 @@ from app.plugins.tencent.client import TencentClient, TencentError
 logger = logging.getLogger(__name__)
 
 # 只声明真实提供的数据集; 未声明的数据集 provider_has_dataset 为 False → 回退 TickFlow
-_DATASETS = ("realtime", "depth5")
+_DATASETS = ("realtime", "daily", "depth5")
 
 # 全市场标的池来源: 个股维表 + ETF 维表 (与 jobs.daily_pipeline._resolve_universe 同口径,
 # 额外并入 ETF —— 声明 realtime 后全市场轮询里的 ETF 也由本插件出数)
@@ -406,6 +408,76 @@ class TencentProvider:
         logger.info("腾讯行情指数拉取完成: %d 条(请求 %d 只)", len(records), len(wanted))
         return records
 
+    # ---- daily (免费日K备用源) ----
+    def iter_daily(
+        self,
+        symbols: list[str],
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        asset_type: str = "stock",
+        on_chunk_done: Callable[[int, int], None] | None = None,
+    ):
+        """逐只从免费腾讯 newfqkline 拉取日K, yield 内部契约标准 frame。
+
+        `app.services.free_daily` 注释说「只给 ETF / 指数用」, 那是它在
+        TickFlow 自愈链路里被限定的**用途**; 底层
+        `iter_free_daily_frames` 本身按任意 symbol 列表取数, 并无资产类型限制,
+        所以这里拿它给股票日K做备用源。frame 字段 symbol/date/open/high/low/
+        close/volume/amount/quote_ts 全部由 free_daily → to_kline_frame 产出。
+
+        data_dir=None: free_daily 会跳过裸码→带后缀维表映射; 调用方传
+        `600000.SH` 这类带后缀符号时不受影响。单只失败由底层软跳过, 不抛异常。
+        """
+        from app.services.free_daily import iter_free_daily_frames
+
+        try:
+            yield from iter_free_daily_frames(
+                symbols,
+                start_time=start_time,
+                end_time=end_time,
+                data_dir=None,
+                on_chunk_done=on_chunk_done,
+                workers=8,
+            )
+        except Exception as e:  # noqa: BLE001 — 备用源任何失败都软返回, 不抛给主链路
+            logger.warning("腾讯免费日K备用源拉取失败: %s", e)
+            return
+
+    def get_daily(
+        self,
+        symbols: list[str],
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        asset_type: str = "stock",
+        on_chunk_done: Callable[[int, int], None] | None = None,
+    ) -> pl.DataFrame:
+        """聚合 iter_daily 的全部 frame; 失败/空结果返回空契约帧。"""
+        frames = list(self.iter_daily(
+            symbols,
+            start_time=start_time,
+            end_time=end_time,
+            asset_type=asset_type,
+            on_chunk_done=on_chunk_done,
+        ))
+        frames = [frame for frame in frames if frame is not None and not frame.is_empty()]
+        if not frames:
+            return pl.DataFrame(schema={
+                "symbol": pl.String,
+                "date": pl.Date,
+                "open": pl.Float64,
+                "high": pl.Float64,
+                "low": pl.Float64,
+                "close": pl.Float64,
+                "volume": pl.Float64,
+                "amount": pl.Float64,
+                "quote_ts": pl.Int64,
+            })
+        try:
+            return pl.concat(frames, how="diagonal_relaxed")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("腾讯免费日K备用源 frame 合并失败: %s", e)
+            return pl.DataFrame(schema=frames[0].schema)
+
     # ---- depth5 ----
     def get_depth_batch(self, symbols: list[str]) -> dict[str, dict]:
         """五档盘口 → {symbol: 标准盘口字典}。数量单位手, 价格为 0 的档位剔除。"""
@@ -453,6 +525,23 @@ class TencentProvider:
                 "rows": len(head),
                 "columns": list(head[0].keys()) if head else list(_REALTIME_FIELDS),
                 "preview": head[:5],
+            }
+
+        if dataset == "daily":
+            frame = self.get_daily(wanted[:2])
+            head = frame.head(5).to_dicts()
+            for row in head:  # date → ISO 字符串, 保证 JSON 可序列化
+                for key, value in list(row.items()):
+                    if isinstance(value, datetime):
+                        row[key] = value.isoformat()
+                    elif hasattr(value, "isoformat"):
+                        row[key] = value.isoformat()
+            return {
+                "provider": self.name,
+                "dataset": dataset,
+                "rows": frame.height,
+                "columns": list(frame.columns),
+                "preview": head,
             }
 
         depths = {

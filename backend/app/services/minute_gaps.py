@@ -32,6 +32,15 @@ COMPLETE_RATIO = 0.9
 # 单次扫描最多返回的缺口行数 (避免全市场缺口清单撑爆响应)
 MAX_GAP_ROWS = 2000
 
+# 「时间跨度是否完整」的判定边界 (v0.3.100)。
+#
+# 只看根数会把「无成交分钟」误当成可补的缺口: 北交所相当一部分标的整日只有
+# 40~60 根 (rest 分钟确实没有成交, 上游本来就不返回), 但它们的时间跨度是完整
+# 的 09:31~15:00。实测对这类标的补拉后新增 0 根 —— 反复补也补不出来。
+# 真正能补的缺口是**跨度被截断**的: 分区只写到 09:52 / 11:30 / 14:34 那种。
+SPAN_START_LIMIT = "09:35"   # 首个分钟晚于这个时刻 → 开盘那段丢了
+SPAN_END_LIMIT = "14:55"     # 末个分钟早于这个时刻 → 尾盘那段丢了
+
 
 @dataclass(frozen=True)
 class MinuteGap:
@@ -48,6 +57,17 @@ class MinuteGap:
     def missing_bars(self) -> int:
         return max(0, self.expected_bars - self.actual_bars)
 
+    @property
+    def span_truncated(self) -> bool:
+        """时间跨度是否被截断 —— 只有这类缺口补拉才有东西可拿。
+
+        根数不足但跨度完整 = 该日有无成交分钟 (北交所标的常见 40~60 根),
+        上游本来就没有这些数据, 补拉只会白跑。
+        """
+        if not self.first_time or not self.last_time:
+            return True
+        return self.first_time > SPAN_START_LIMIT or self.last_time < SPAN_END_LIMIT
+
     def to_dict(self) -> dict:
         return {
             "symbol": self.symbol,
@@ -57,6 +77,7 @@ class MinuteGap:
             "missing_bars": self.missing_bars,
             "first_time": self.first_time,
             "last_time": self.last_time,
+            "span_truncated": self.span_truncated,
         }
 
 
@@ -144,6 +165,96 @@ def count_remaining_gaps(minute_dir: Path, trade_date: _date, symbols: list[str]
     expected = _expected_bars_for(trade_date, now.date(), (now.hour, now.minute))
     bad, _ = incomplete_minute_groups(df, minute_dir.parent / "kline_daily", trade_date.isoformat(), expected)
     return len(symbols) - df["symbol"].n_unique() + bad.height
+
+
+def _partition_row_count(part: Path) -> int:
+    """分区行数 (只读 parquet 元数据)。异常返回 -1, 交由调用方按未知处理。"""
+    try:
+        return int(pl.scan_parquet(part).select(pl.len()).collect().item())
+    except Exception as e:  # noqa: BLE001
+        logger.warning("分钟分区计数失败 %s: %s", part, e)
+        return -1
+
+
+def recent_gap_targets(
+    minute_dir: Path,
+    *,
+    today: _date,
+    now_hm: tuple[int, int],
+    days: int,
+    universe: list[str],
+    daily_dir: Path | None = None,
+    limit: int = 60_000,
+    source_depth_days: int | None = None,
+) -> dict[str, list[str]]:
+    """盘后定向补拉目标: {交易日: [需补标的]} —— 只看最近 days 个交易日。
+
+    为什么需要它 (v0.3.100, 用户 m05435「需要能及时更新」): 盘后同步原实现是
+    从本地最新分钟 K 追尾增量, 收盘后最新时间就是 15:00, 追尾区间为空 —— 于是
+    「盘后同步」永远补不出当日更早的缺口, 而盘中服务只要慢一点, 分区就只剩
+    零星快照 (实测 2026-12-09 一整天 09:30-13:00 全缺)。改成缺口驱动后,
+    只补「该有而没有」的 (symbol, 交易日), 成本与缺口规模成正比。
+
+    交易日窗口: 优先用日K分区当交易日历 (`daily_dir`), 因为分钟分区本身可能缺
+    整整几天 (冷启动/停机) —— 只有分钟分区的话根本发现不了那几天。给不出日历
+    时退回「分钟分区日期 ∪ 今天」, 保证仍能补当日。
+
+    source_depth_days: 当前分钟源能回溯的交易日数 (`minute_history_days`)。源
+    只会返回「从现在往回数 N 根」, 早于这个深度的日期**物理上补不出来**, 请求
+    也只会拿回窗口之后的尾部 —— 白跑一轮还要几百秒。传了就把窗口裁到深度内,
+    让盘后任务不去碰注定失败的日期 (实测 sina 深度 4, 而 11-26/11-27 早已超出)。
+
+    返回口径:
+    - 完整日期不返回;
+    - 分区缺失或整区无数据 → 该日目标为全 universe (冷启动 / 新上市标的);
+    - 分区残缺 → 该日目标为体检判定的残缺标的。
+    调用方按日逐批 `repair_date` 补拉即可 (只写缺失键, 幂等)。
+    """
+    if days <= 0 or not universe:
+        return {}
+    existing: dict[str, Path] = {}
+    if minute_dir.exists():
+        for part in minute_dir.glob("date=*/part.parquet"):
+            existing[part.parent.name.removeprefix("date=")] = part
+
+    calendar: set[str] = set()
+    if daily_dir is not None and daily_dir.exists():
+        calendar = {
+            p.parent.name.removeprefix("date=")
+            for p in daily_dir.glob("date=*/part.parquet")
+        }
+
+    candidates = sorted(set(existing) | calendar)
+    today_str = today.isoformat()
+    # 没有任何日历信息 (全新库) 时至少把今天算进来。
+    window = [d for d in candidates if d <= today_str][-days:] if candidates else [today_str]
+    if source_depth_days is not None:
+        # 源只能「从现在往回数 N 根」: 深度外的日期注定拿不到数据, 不做目标。
+        window = window[-max(1, source_depth_days):]
+
+    targets: dict[str, list[str]] = {
+        day: list(universe) for day in window if day not in existing
+    }
+    scan_dates = [day for day in window if day in existing]
+    if scan_dates:
+        scan = scan_minute_gaps(
+            minute_dir, today=today, now_hm=now_hm, dates=scan_dates, limit=limit,
+        )
+        wanted = set(universe)
+        for row in scan["gaps"]:
+            # 只补「跨度被截断」的: 根数不足但跨度完整属无成交分钟, 补也补不出来。
+            if row.get("span_truncated") is False:
+                continue
+            # 分区里可能有已退市/不在标的池的老记录, 不在池里的不补。
+            if row["symbol"] not in wanted:
+                continue
+            targets.setdefault(row["date"], []).append(row["symbol"])
+        # scan_minute_gaps 把「存在但一行都没有」的分区算作完整 (体检查询时的
+        # 语义), 这里必须按缺口处理 —— 否则空分区会永远补不上。
+        for day in scan_dates:
+            if _partition_row_count(existing[day]) == 0 and day not in targets:
+                targets[day] = list(universe)
+    return targets
 
 
 def scan_minute_gaps(

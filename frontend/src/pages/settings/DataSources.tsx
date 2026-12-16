@@ -371,6 +371,115 @@ function CapabilityRoutingSection() {
   )
 }
 
+/** 备用数据源: 主源失败/空数据时按序切换 (仅 realtime/daily), TickFlow 恒为最终兜底。
+ *  depth5 独立路由不跨源回退 (CONTRIBUTING.md 能力路由矩阵契约)。 */
+function FallbackRoutingSection() {
+  const qc = useQueryClient()
+  const prefs = usePreferences()
+  const matrix = useQuery({ queryKey: QK.capabilityMatrix, queryFn: api.capabilityMatrix })
+  const [saving, setSaving] = useState(false)
+
+  type FallbackField = 'realtime_data_provider' | 'daily_data_provider'
+  const fields: Array<{ field: FallbackField; capId: string; label: string }> = [
+    { field: 'realtime_data_provider', capId: 'realtime', label: '实时行情' },
+    { field: 'daily_data_provider', capId: 'daily', label: '日K数据' },
+  ]
+  const fallbacks = prefs.data?.data_source_fallbacks ?? {}
+  const matrixCaps = matrix.data?.capabilities ?? []
+
+  const mut = useMutation({
+    mutationFn: (next: NonNullable<Preferences['data_source_fallbacks']>) =>
+      api.updateDataSourceFallbacks(next),
+    onMutate: async (next) => {
+      setSaving(true)
+      await qc.cancelQueries({ queryKey: QK.preferences })
+      const prev = qc.getQueryData<Preferences>(QK.preferences)
+      if (prev) qc.setQueryData(QK.preferences, { ...prev, data_source_fallbacks: next })
+      return { prev }
+    },
+    onSuccess: () => toast('备用源顺序已保存', 'success'),
+    onError: (e: Error, _next, ctx) => {
+      if (ctx?.prev) qc.setQueryData(QK.preferences, ctx.prev)
+      toast(`保存失败: ${e.message}`, 'error')
+    },
+    onSettled: () => {
+      setSaving(false)
+      qc.invalidateQueries({ queryKey: QK.preferences })
+    },
+  })
+
+  const toggle = (field: FallbackField, name: string) => {
+    const current = [...(fallbacks[field] ?? [])]
+    const idx = current.indexOf(name)
+    if (idx >= 0) current.splice(idx, 1)
+    else {
+      if (current.length >= 4) {
+        toast('备用源最多 4 个', 'error')
+        return
+      }
+      current.push(name)
+    }
+    mut.mutate({ ...fallbacks, [field]: current })
+  }
+
+  return (
+    <section className="rounded-card border border-border bg-surface p-5">
+      <div className="flex items-center gap-2.5 mb-1">
+        <Route className="h-4 w-4 text-secondary shrink-0" />
+        <h2 className="text-sm font-medium text-foreground">备用数据源</h2>
+        <span className="text-[10px] text-muted/60">主源失败自动切换</span>
+      </div>
+      <p className="text-[11px] text-muted mb-4">
+        主源取数失败或返回空时，按下方顺序依次尝试备用源；全部失败后保留已有行情/本地日K兜底。
+        TickFlow 为最终兜底，无需配置。深度行情（五档）独立路由，不跨源回退。
+      </p>
+      <div className="space-y-3">
+        {fields.map(({ field, capId, label }) => {
+          const cap = matrixCaps.find(c => c.id === capId)
+          const primary = prefs.data?.[field] || 'tickflow'
+          const chosen = fallbacks[field] ?? []
+          const seen = new Set<string>()
+          const candidates = [...(cap?.candidates ?? []), ...(cap?.pending ?? [])].filter(c => {
+            if (c.name === primary || c.name === 'tickflow' || c.name === 'same_as_daily' || seen.has(c.name)) return false
+            seen.add(c.name)
+            return true
+          })
+          return (
+            <div key={field} className="rounded-lg border border-border/50 bg-elevated/20 px-3.5 py-3">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-medium text-foreground w-16 shrink-0">{label}</span>
+                <span className="text-[10px] text-muted/60">主源</span>
+                <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10px] text-accent">
+                  {displayOfName(matrix.data, primary)}
+                </span>
+                <span className="text-[10px] text-muted/40">→ 失败切换 →</span>
+                {candidates.length === 0 ? (
+                  <span className="text-[10px] text-muted/50">暂无其他可用源（可在下方数据源区接入）</span>
+                ) : candidates.map(c => (
+                  <button
+                    key={c.name}
+                    type="button"
+                    disabled={saving}
+                    onClick={() => toggle(field, c.name)}
+                    title={c.note || c.status || `${chosen.includes(c.name) ? '移除' : '添加'}备用源 ${c.display}`}
+                    className={tagCls(chosen.includes(c.name))}
+                  >
+                    {chosen.includes(c.name) && <Check className="h-2.5 w-2.5" />}
+                    {c.display}
+                  </button>
+                ))}
+              </div>
+              <div className="mt-1.5 text-[10px] text-muted/50">
+                切换顺序：{[primary, ...chosen, 'tickflow'].map(n => displayOfName(matrix.data, n)).join(' → ')}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
 /** 插件 API Key 配置区块 (嵌入插件详情卡, 不再独立成卡)。
  *  先探后存: 后端用候选 Key 实探一次, 无效不落盘; secrets.json 优先于 .env。 */
 export function PluginKeyConfig({ plugin }: { plugin: PluginDataSourceItem }) {
@@ -703,6 +812,9 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
     <div className="space-y-5 max-w-5xl">
       {/* ===== 上区: 能力路由 (能力为主视图, 点标签切换提供方) ===== */}
       <CapabilityRoutingSection />
+
+      {/* ===== 备用源: 主源失败自动切换顺序 ===== */}
+      <FallbackRoutingSection />
 
       {/* ===== 下区: 数据源 (源为主视图, 配置/接入) ===== */}
       <AnchorWrap highlight={highlight} anchor="data-sources">

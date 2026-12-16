@@ -320,6 +320,8 @@ class FuyaoProvider:
         self._client: FuyaoClient | None = None
         self._dump_memo: dict[str, pl.DataFrame] = {}
         self._dump_path_memo: dict[str, Path] = {}
+        # v0.3.84: 上一轮 iter_daily 里补查失败(限流/网络)的标的, 供同步层上报缺口。
+        self._last_failed_symbols: list[str] = []
 
     def close(self) -> None:  # loader.load_all 重建注册表时会对每个 provider 调 close
         if self._client is not None:
@@ -689,10 +691,26 @@ class FuyaoProvider:
         return out.select(cols).sort(["symbol", "date"]) if not out.is_empty() else out.select(cols)
 
     def _historical_batch_rows(self, symbols: list[str], start_d: date, end_d: date) -> list[dict]:
-        """每组至多10只、每片至多10年;只为缺组回退,合法空组不重复拉取。"""
+        """每组至多10只、每片至多10年;只为缺组回退,合法空组不重复拉取。
+
+        v0.3.84 (用户 m47157): 限流/网络类错误不再向上抛。
+
+        原实现只把 FuyaoUnknownSymbolError 当「跳过」，其它 FuyaoError（典型是
+        收盘后 free-api 的 `HTTP 429`）一律 `raise ProviderRequestError`。同步层
+        `_persist_daily_chunks` 是「先落 staging 再整体提交」，异常会让**整轮**
+        已成功的标的一起丢弃，进而使盘后管道在 sync_daily 阶段直接失败 —— 之后
+        的 enriched 定版 / regime / 结算全部不跑，日K与情绪周期就永远停在盘中
+        快照上（923 上 11-23/25/26 连续三天如此，日志 traceback 逐字：
+        `app.plugins.fuyao.client.FuyaoError: HTTP 429: /api/a-share/prices/historical`）。
+
+        改为与 `_historical_bars` 一致的「软返回」：失败标的记进
+        `self._last_failed_symbols` 后继续，让已取到的行照常落盘；调用方可读该
+        列表把缺口当作缺陷上报，而不是让整轮作废。
+        """
         client = self._get_client()
         out: list[dict] = []
         unknown_symbols: set[str] = set()
+        failed: list[str] = []
         start, end = _ms_of_date(start_d), _ms_of_date(end_d)
         while start <= end:
             chunk_end = min(end, start + _HIST_MAX_SPAN_MS - 1)
@@ -718,11 +736,19 @@ class FuyaoProvider:
                                 logger.warning("扶摇历史日K未覆盖 %s,本轮跳过并保留本地历史", symbol)
                                 time.sleep(_HIST_INTERVAL_S)
                                 continue
-                            # 同步层会丢弃暂存帧,避免一部分标的成功后误报整轮完成。
-                            raise ProviderRequestError(f"扶摇日K补查失败 {symbol}: {err}") from err
+                            failed.append(symbol)
+                            logger.warning("扶摇日K补查失败 %s,本轮跳过并保留本地历史: %s", symbol, err)
+                            time.sleep(_HIST_INTERVAL_S)
+                            continue
                         time.sleep(_HIST_INTERVAL_S)
                     out.extend(_kline_rows(symbol, bars))
             start = chunk_end + 1
+        if failed:
+            logger.warning(
+                "扶摇日K本轮有 %d 只标的补查失败(限流/网络), 已落盘其余 %d 只, 失败名单见 last_failed_symbols",
+                len(failed), len(symbols) - len(failed) - len(unknown_symbols),
+            )
+        self._last_failed_symbols = failed
         return out
 
     def _historical_bars(self, symbol: str, start_d: date, end_d: date) -> list[dict]:

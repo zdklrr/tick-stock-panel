@@ -116,6 +116,45 @@ def test_settle_paper_survives_broken_partition_scan(env, monkeypatch):
     assert totals["days"] == [D4.isoformat()]
 
 
+def test_settle_paper_skips_today_before_close_settled(env, monkeypatch):
+    """盘中不得结算「今天」—— 否则「今日盈亏」基准变成今天, 恒为 0 (v0.3.85)。"""
+    data_dir, repo = env
+    from datetime import datetime
+
+    from app.market_time import CN_TZ
+
+    paper.settle_day(data_dir, D1.isoformat())
+    monkeypatch.setattr(daily_pipeline, "cn_today", lambda: D4)
+    monkeypatch.setattr(
+        "app.market_time.cn_now",
+        lambda: datetime(2026, 11, 13, 10, 30, tzinfo=CN_TZ),
+    )
+
+    totals = daily_pipeline.settle_paper(repo, D4)
+
+    # 今天(D4)被剔掉, 只补到 D3
+    assert totals["days"] == [D2.isoformat(), D3.isoformat()]
+
+
+def test_settle_paper_settles_today_after_close_settled(env, monkeypatch):
+    """收盘定型(15:05)后必须照常结算今天, 否则净值永远差一天。"""
+    data_dir, repo = env
+    from datetime import datetime
+
+    from app.market_time import CN_TZ
+
+    paper.settle_day(data_dir, D1.isoformat())
+    monkeypatch.setattr(daily_pipeline, "cn_today", lambda: D4)
+    monkeypatch.setattr(
+        "app.market_time.cn_now",
+        lambda: datetime(2026, 11, 13, 15, 35, tzinfo=CN_TZ),
+    )
+
+    totals = daily_pipeline.settle_paper(repo, D4)
+
+    assert totals["days"] == [D2.isoformat(), D3.isoformat(), D4.isoformat()]
+
+
 def test_pipeline_failure_still_settles_paper(monkeypatch, env):
     """run_now 抛错 (如 fuyao 429) 时, 兜底路径仍要把结算跑掉。"""
     data_dir, repo = env

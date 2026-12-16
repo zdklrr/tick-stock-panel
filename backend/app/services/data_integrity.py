@@ -13,6 +13,9 @@
 - 分区缺失的候选日  → 缺口 (配置了 fuyao apikey → 按真实交易日检测;
   未配置 → 直接降级工作日近似; 节假日误报对修复只是空拉取, 但对
   realtime_gate 是 409 死锁 — 休市日永远无数据, 门禁循环放行不了)
+- 分区存在但只有个别标的 (行数远少于同表近期常见规模) → 稀疏残分区 (sparse)。
+  这类分区行数/字段/quote_ts 全「正常」, 旧判据完全看不见, 于是管道只从
+  「最后分区日」起步的回补永远绕开它们 (实测 320 个 ETF 日分区只剩 1 根)。
 
 自动检查优先读取 parquet 元数据; 显式 deep 自检额外按有界批次验证日K字段和数值。
 """
@@ -21,12 +24,14 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import statistics
 import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
+from functools import lru_cache
 from pathlib import Path
 
 import polars as pl
@@ -49,6 +54,14 @@ SCAN_WINDOW_DAYS = 7
 # 自动修复窗口: 最早坏日距今超过 N 个自然日 → 只报告不自动修 (更大缺口由用户手动 repair)
 AUTO_REPAIR_MAX_LAG_DAYS = 5
 
+# 稀疏分区判据 (标的覆盖不全): 行数远低于同表近期基准 → 只写了个别标的的残分区。
+# 这类分区行数、字段、quote_ts 全部「正常」, 旧判据里永远不算坏分区, 于是盘后管道
+# 只从「最后分区日」起步的回补永远绕开它们 (实测 320 个 ETF 日分区只剩 510300 一根)。
+# 基准 = 同日之前最近 N 个分区的行数中位数; 表本身还没铺开 (基准过小) 时不判定。
+SPARSE_RATIO = 0.3
+SPARSE_BASELINE_MIN = 50
+SPARSE_BASELINE_PARTITIONS = 20
+
 # 参与检测的日K族表 (实时 flush 会写这三族的 daily/enriched)
 _DAILY_TABLES = ("kline_daily", "kline_etf_daily", "kline_index_daily")
 
@@ -64,7 +77,7 @@ TABLE_FAMILY = {
 class IntegrityIssue:
     day: date
     table: str
-    kind: str  # snapshot / missing / corrupt / invalid / unconfirmed
+    kind: str  # snapshot / missing / corrupt / invalid / unconfirmed / sparse
     # snapshot 且能定位时: 缺权威行(batch)的 symbol 清单 (修复只拉这些);
     # 空 = 干净或无法定位 (missing / 列缺失 / 读失败), 修复回退全市场。
     symbols: tuple[str, ...] = ()
@@ -344,6 +357,83 @@ def _partition_is_snapshot(day: date, part_dir: Path, quote_ts_max_ms: int | Non
     return defects is None or bool(defects)
 
 
+@lru_cache(maxsize=8192)
+def _parquet_row_count_cached(path_s: str, _mtime: int, _size: int) -> int:
+    """按 (路径, mtime, size) 缓存行数: 文件被重写即失效, 未变则零成本。"""
+    import pyarrow.parquet as pq
+
+    try:
+        return pq.ParquetFile(path_s).metadata.num_rows
+    except Exception as e:  # noqa: BLE001 — 读不动就当它没贡献行数
+        logger.debug("sparse baseline: 跳过无法读取的分区文件 %s: %s", path_s, e)
+        return 0
+
+
+def _partition_row_count(part_dir: Path) -> int:
+    """分区总行数 (parquet 元数据, 不解压数据页)。"""
+    total = 0
+    for path in sorted(part_dir.glob("*.parquet")):
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        total += _parquet_row_count_cached(str(path), info.st_mtime_ns, info.st_size)
+    return total
+
+
+@lru_cache(maxsize=64)
+def _partition_days_cached(table_dir_s: str, _stamp: int) -> tuple[date, ...]:
+    """已存在的日期分区 (目录 mtime 作键: 只有增删分区才会变, 就地重写不影响)。"""
+    days: list[date] = []
+    for part in Path(table_dir_s).glob("date=*"):
+        if not part.is_dir():
+            continue
+        try:
+            days.append(date.fromisoformat(part.name[5:]))
+        except ValueError:
+            continue
+    return tuple(sorted(days))
+
+
+def _partition_days(table_dir: Path) -> tuple[date, ...]:
+    try:
+        stamp = table_dir.stat().st_mtime_ns
+    except OSError:
+        return ()
+    return _partition_days_cached(str(table_dir), stamp)
+
+
+def _sparse_baseline(table_dir: Path, day: date) -> int | None:
+    """同表在 day 之前最近 N 个分区的行数中位数; 表还没铺开时返回 None。"""
+    older = [d for d in _partition_days(table_dir) if d < day][-SPARSE_BASELINE_PARTITIONS:]
+    counts = [n for d in older if (n := _partition_row_count(table_dir / f"date={d}")) > 0]
+    if len(counts) < 3:
+        return None
+    baseline = int(statistics.median(counts))
+    return baseline if baseline >= SPARSE_BASELINE_MIN else None
+
+
+def _partition_sparse_reason(
+    data_dir: Path, table: str, day: date, part: Path,
+) -> str | None:
+    """覆盖不足的残分区判据: 行数 < 同表近期中位数 × SPARSE_RATIO。
+
+    只在历史日判定 (今天仍在实时增量, 少几行是常态)。基准取不到
+    (表刚建立 / 历史分区太少) 时一律不判定, 避免新库首日误报。
+    """
+    if day >= cn_today():
+        return None
+    rows = _partition_row_count(part)
+    if rows <= 0:
+        return None  # 空分区已由 _partition_problem 判 corrupt
+    baseline = _sparse_baseline(Path(data_dir) / table, day)
+    if baseline is None:
+        return None
+    if rows >= max(1, int(baseline * SPARSE_RATIO)):
+        return None
+    return f"标的覆盖不全 ({rows} 行, 同表近期常见 {baseline} 行)"
+
+
 def inspect_daily_partition(data_dir: Path, table: str, day: date, *, deep: bool = True) -> IntegrityIssue | None:
     if table not in TABLE_FAMILY:
         raise ValueError("不支持的日K资产类型")
@@ -354,6 +444,12 @@ def inspect_daily_partition(data_dir: Path, table: str, day: date, *, deep: bool
     if problem:
         kind, reason, files, symbols = problem
         return IntegrityIssue(day, table, kind, symbols=symbols, reason=reason, files=files)
+    # 稀疏残分区: 行数/字段/时间戳都正常, 只有标的覆盖严重不足。
+    # 必须放在 snapshot 判定之前 —— 1 行的分区里那 1 行通常是权威行,
+    # snapshot 判据直接放行, 稀疏分区就会被永久当成「完整」。
+    sparse = _partition_sparse_reason(data_dir, table, day, part)
+    if sparse:
+        return IntegrityIssue(day, table, "sparse", reason=sparse)
     defects = _partition_snapshot_defects(day, part, _quote_ts_max_ms(part))
     if defects is None or defects:
         return IntegrityIssue(day, table, "snapshot", symbols=tuple(sorted(defects)) if defects else ())
@@ -607,6 +703,7 @@ def describe_issues(issues: list[IntegrityIssue]) -> str:
         reason = {
             "snapshot": "停机前的盘中快照", "missing": "缺失",
             "corrupt": "文件损坏或为空", "invalid": "日K数值异常", "unconfirmed": "缺失待核实",
+            "sparse": "标的覆盖不全 (只写了个别标的)",
         }.get(kind, "需要检查")
         parts.append(f"{labels.get(table, '日K')}：{day_text} 的数据为{reason}")
     return "；".join(parts)
@@ -731,8 +828,10 @@ def launch_integrity_repair(
 def boot_integrity_check(app_state) -> None:
     """启动自检 (后台线程调用): 发现窗口内的坏数据自动创建修复任务。
 
-    分钟K缺口无需单独处理 — 修复管道 Step 2.5 在 minute_sync_enabled 时
-    以 start=max(datetime) 增量补洞, 天然覆盖停机缺口。
+    分钟K不在这里处理 — v0.3.100 起盘后管道 Step 2.5 改为缺口驱动
+    (`minute_gaps.recent_gap_targets` → 逐日 `repair_date` 定向补拉), 已经能补齐
+    当日更早的缺口。注意旧注释「以 start=max(datetime) 增量补洞」是错的: 收盘后
+    本地最新分钟时间就是 15:00, 追尾窗口为空, 那样根本补不出当日缺口。
     """
     repo = getattr(app_state, "repo", None)
     if repo is None:

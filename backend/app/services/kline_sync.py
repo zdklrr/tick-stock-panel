@@ -34,7 +34,7 @@ from app.data_providers.minute_stream import iter_minute_frames
 from app.indicators.pipeline import filter_halt_days
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import scan_daily_parquet
-from app.services import minute_adjust, preferences
+from app.services import free_daily, minute_adjust, preferences
 from app.services.shared_work import SharedWork, WorkBusyError
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
@@ -51,6 +51,37 @@ logger = logging.getLogger(__name__)
 
 _single_minute_work = SharedWork("minute.single", max_pending=128, max_entries=512,
                                max_bytes=16 * 1024 * 1024, size_of=lambda frame: frame.estimated_size())
+
+
+# ── TickFlow 日K不可用标记 (v0.3.91, 用户 m52225) ─────────────────────────
+# 熔断只解决「同一阶段内不逐块空耗」, 但指数阶段熔断完转免费源后, ETF 阶段
+# 又会从头再探 2 个分块 (~254s)。一天里多次运行管道(手动+定时), 每次都要
+# 重新踩一遍。这里记一个带 TTL 的内存标记: 一个阶段探测到 TickFlow 日K
+# 整体不可用, 后面的阶段/后续运行在 TTL 内直接走免费源。
+_TF_DAILY_DOWN_UNTIL: float = 0.0
+_TF_DAILY_DOWN_SECONDS = 600.0
+
+
+def mark_tickflow_daily_down(seconds: float = _TF_DAILY_DOWN_SECONDS) -> None:
+    """记下「TickFlow 日K 当前不可用」, 后续 sync 在 TTL 内直接走免费源。"""
+    global _TF_DAILY_DOWN_UNTIL
+    import time as _time
+
+    _TF_DAILY_DOWN_UNTIL = _time.monotonic() + max(0.0, float(seconds))
+
+
+def tickflow_daily_is_down() -> bool:
+    """TickFlow 日K是否处于「刚探测到不可用」的冷却期。"""
+    import time as _time
+
+    return _time.monotonic() < _TF_DAILY_DOWN_UNTIL
+
+
+def reset_tickflow_daily_down() -> None:
+    """清掉标记 (测试用; 也可在确认恢复后主动清)。"""
+    global _TF_DAILY_DOWN_UNTIL
+    _TF_DAILY_DOWN_UNTIL = 0.0
+
 
 
 def _log_cap_unavailable(cap_id: str, action: str) -> None:
@@ -131,22 +162,45 @@ def _normalize_daily(df_in, default_symbol: str | None = None) -> pl.DataFrame:
     return df.select(keep)
 
 
+#: 裸符号补全要查的维表 (股票 / ETF / 指数 / 扩展标的)。
+#:
+#: v0.3.90 (用户 m52225): 原来只读 `instruments/instruments.parquet` —— 那是**只有个股**
+#: 的维表。ETF 与指数的裸符号 (如 `510300`) 在里面找不到唯一匹配, 于是被
+#: `_normalize_bare_symbols` 判成「不支持或非股票」直接跳过、根本不发请求, 而
+#: `daily_repair_universe("etf")` 的 required 恰好就是裸码 → `iter_daily_frames`
+#: 取不到该标的 → `repair_daily` 抛「数据源未返回 … 的修补日K (510300)」→
+#: **整条盘后管道在 Step 1 之前就死掉**, ETF 全量 / enriched 定版 / 情绪周期 /
+#: 模拟盘结算一次都不执行 (本机 ETF 表常年只有 510300 一只、etf_enriched 无目录)。
+_INSTRUMENT_TABLES: tuple[tuple[str, str], ...] = (
+    ("instruments", "instruments.parquet"),
+    ("instruments_etf", "instruments_etf.parquet"),
+    ("instruments_index", "instruments_index.parquet"),
+    ("instruments_ext", "instruments_ext.parquet"),
+)
+
+
 def _instruments_symbol_index(data_dir) -> dict[str, list[str]] | None:
-    """裸代码 → instruments 维表完整符号列表; 维表缺失/不可读返回 None。"""
-    path = data_dir / "instruments" / "instruments.parquet"
-    if not path.exists():
-        return None
-    try:
-        symbols = pl.read_parquet(path, columns=["symbol"])["symbol"].drop_nulls().to_list()
-    except Exception as e:
-        logger.warning("instruments 维表读取失败, 裸符号无法补全后缀: %s", e)
-        return None
+    """裸代码 → 维表完整符号列表 (含 ETF / 指数 / 扩展标的); 全部维表都缺失返回 None。"""
     index: dict[str, list[str]] = {}
-    for s in symbols:
-        code, _, _suffix = str(s).partition(".")
-        if code:
-            index.setdefault(code, []).append(str(s))
-    return index
+    found_any = False
+    for folder, filename in _INSTRUMENT_TABLES:
+        path = data_dir / folder / filename
+        if not path.exists():
+            continue
+        try:
+            symbols = pl.read_parquet(path, columns=["symbol"])["symbol"].drop_nulls().to_list()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("instruments 维表读取失败 (%s), 裸符号补全跳过该表: %s", folder, e)
+            continue
+        found_any = True
+        for s in symbols:
+            code, _, _suffix = str(s).partition(".")
+            if not code:
+                continue
+            bucket = index.setdefault(code, [])
+            if str(s) not in bucket:
+                bucket.append(str(s))
+    return index if found_any else None
 
 
 def _normalize_bare_symbols(
@@ -198,6 +252,31 @@ def _normalize_bare_symbols(
     return out, resolved, skipped
 
 
+def _abort_on_consecutive_fail(
+    consecutive_fail: int, i: int, chunks: list[list[str]],
+    failed_syms: list[str], *, asset_type: str, threshold: int = 3,
+) -> bool:
+    """连续多个分块全部失败 → 判定数据源整体不可用, 提前中止剩余分块。
+
+    v0.3.91 (用户 m52225): 与 `sync_adj_factor` 同款熔断, 这里补齐日K主路。
+    没有这个熔断时, TickFlow 证书失效/整站不可达会让**每个**分块各耗一次
+    「30s 超时 × 3 重试」(实测 ~126s), 指数 6 块 + ETF 18 块累计 ~2500s,
+    远超盘后管道的 1200s 上限 —— 管道整条被取消, 比原来「一条报错打死」更糟。
+    提前 break 后由上层(TickFlow 失败)转免费源兜底。
+    """
+    if consecutive_fail < threshold:
+        return False
+    remaining = [sym for c in chunks[i + 1:] for sym in c]
+    failed_syms.extend(remaining)
+    mark_tickflow_daily_down()
+    logger.warning(
+        "%s: 连续 %d 个分块全部失败, 疑似数据源不可用, 提前中止剩余 %d 个分块 "
+        "(%d 个标的) 以免拖死管道",
+        asset_type, consecutive_fail, len(chunks) - i - 1, len(remaining),
+    )
+    return True
+
+
 def sync_daily_batch(symbols: list[str],
                      count: int | None = None,
                      batch_size: int | None = None,
@@ -218,6 +297,7 @@ def sync_daily_batch(symbols: list[str],
     out: list[pl.DataFrame] = []
     chunks = chunked(symbols, batch_size)
     failed_syms: list[str] = []
+    consecutive_fail = 0  # v0.3.91: 连续全失败分块计数, 见下方熔断说明
 
     for i, chunk in enumerate(chunks):
         sleep_between_batches(i, rpm)
@@ -238,16 +318,31 @@ def sync_daily_batch(symbols: list[str],
             logger.warning("batch fetch timed out for %d symbols (chunk %d/%d): %s",
                            len(chunk), i + 1, len(chunks), e)
             failed_syms.extend(chunk)
+            consecutive_fail += 1
             if on_chunk_done:
                 # 心跳: 分块失败也推进进度/取消检查点, 防持续超时的同步
                 # 长时间无上报(reap 误判)且协作取消无边界可退出。
                 on_chunk_done(i + 1, len(chunks))
+            if _abort_on_consecutive_fail(
+                consecutive_fail, i, chunks, failed_syms, asset_type="daily",
+            ):
+                break
             continue
         except Exception as e:  # noqa: BLE001
             logger.warning("batch fetch failed for %d symbols (chunk %d/%d): %s",
                            len(chunk), i + 1, len(chunks), e)
             failed_syms.extend(chunk)
+            consecutive_fail += 1
+            if _abort_on_consecutive_fail(
+                consecutive_fail, i, chunks, failed_syms, asset_type="daily",
+            ):
+                break
             continue
+
+        # 拿到数据就清零: 空返回(该窗口无K线)不算失败也不算成功。
+        if raw:
+            consecutive_fail = 0
+
 
         # False 直转: timestamp(UTC 毫秒) → 北京墙钟 datetime 列,
         # _normalize_daily 将 datetime 映射为 date — 与 SDK True 路径的
@@ -289,6 +384,22 @@ class DailySourceUnavailableError(RuntimeError):
     """有效日K路由没有可用数据能力。"""
 
 
+def _data_dir_for_free() -> Path:
+    """免费源建「裸码→带后缀」索引时要用的数据目录。
+
+    v0.3.90 (用户 m52225): 不能给 `iter_daily_frames` 加 `data_dir` 形参 ——
+    既有测试(如 `tests/test_precise_daily_repair.py`)会整体 monkeypatch 这个函数,
+    多一个关键字参数会让 fake 直接 `TypeError`。索引只用于**发请求前**补后缀,
+    读错目录最坏情况是退回按首位猜交易所(`free_daily.to_tencent_symbol`), 不影响正确性。
+    """
+    try:
+        from app.config import settings
+
+        return Path(settings.data_dir)
+    except Exception:  # noqa: BLE001 — 配置未就绪时按「无索引」处理, 不阻断取数
+        return Path(".")
+
+
 def iter_daily_frames(
     symbols: list[str], capset: CapabilitySet, *,
     start_time: datetime, end_time: datetime, asset_type: str = "stock", on_chunk_done=None,
@@ -298,24 +409,98 @@ def iter_daily_frames(
         raise ValueError("不支持的日K资产类型")
     from app.data_providers import custom
 
-    provider_name = preferences.get_daily_data_provider()
+    # 严格按偏好契约链顺序遍历; tickflow 由链尾原兜底逻辑统一处理。
+    chain = [
+        str(name).strip().lower()
+        for name in preferences.resolve_provider_chain("daily_data_provider")
+    ]
+    provider_name = chain[0] if chain else "tickflow"
     logger.info("日K修补取数: provider=%s asset=%s symbols=%d start=%s end=%s",
                 provider_name, asset_type, len(symbols), start_time.isoformat(), end_time.isoformat())
-    if provider_name != "tickflow" and custom.provider_has_dataset(provider_name, "daily"):
-        found = False
-        for frame in iter_custom_daily_frames(
-            custom.get_provider(provider_name), symbols, asset_type=asset_type,
-            start_time=start_time, end_time=end_time, on_chunk_done=on_chunk_done,
-        ):
-            if not frame.is_empty():
-                found = True
-                yield frame
-        # 非股票源沿用指数/ETF 原有的「明确不支持时回退」契约。
-        if found or asset_type == "stock":
+    candidate_names = [name for name in chain if name != "tickflow"]
+    for name in candidate_names:
+        candidate_yielded = 0
+        try:
+            if not custom.provider_has_dataset(name, "daily"):
+                logger.warning("候选日K数据源 %s 未声明 daily, 尝试下一个", name)
+                continue
+            for frame in iter_custom_daily_frames(
+                custom.get_provider(name), symbols, asset_type=asset_type,
+                start_time=start_time, end_time=end_time, on_chunk_done=on_chunk_done,
+            ):
+                if not frame.is_empty():
+                    candidate_yielded += 1
+                    yield frame
+        except Exception as exc:  # noqa: BLE001 — 单个源失败只切下一个候选
+            logger.warning("自定义日K源 %s 修补取数失败: %s", name, exc)
+        if candidate_yielded > 0:
+            if name != provider_name:
+                logger.info("日K修补取数由备用源 %s 提供(主源 %s 失败)", name, provider_name)
             return
-        logger.warning("日K源 %s 未返回 %s 数据, 修补回退 TickFlow", provider_name, asset_type)
-    elif provider_name != "tickflow":
-        logger.warning("数据源 %s 未提供 daily 能力, 修补回退 TickFlow", provider_name)
+        logger.warning("日K源 %s 未返回 %s 数据, 尝试备用源", name, asset_type)
+
+    # v0.3.91 (用户 m52225 第二轮): TickFlow「不报错但给空帧」也要兜底。
+    #
+    # 原来只有 _iter_tickflow_daily_frames **抛异常**时才走免费源; 实测 NAS 侧
+    # TickFlow 对裸码 510300(ETF) 是「200 成功但 0 行」—— 不抛异常, 于是
+    # iter_daily_frames 静默 yield 0 帧, repair_daily 拿到空 frames 直接抛
+    # 「数据源未返回 2026-12-03 的修补日K (510300)」打死整条盘后管道。
+    # 现在把「取了但一行没拿到」和「抛异常」视为等价, 都要抢救。
+    yielded = 0
+    tickflow_error: Exception | None = None
+    # 只有主源本身就是 tickflow 时才走内置付费客户端; 主源是自定义源且备用链
+    # 全空时不自动回落 tickflow (与 quote_service 的「不自动回落」同口径),
+    # 否则「精准修补自定义源空结果」会静默切到付费源, 违背既有契约。
+    if not candidate_names:
+        try:
+            for frame in _iter_tickflow_daily_frames(
+                symbols, capset, start_time=start_time, end_time=end_time,
+                asset_type=asset_type, on_chunk_done=on_chunk_done,
+            ):
+                yielded += 1
+                yield frame
+        except Exception as exc:  # noqa: BLE001
+            tickflow_error = exc
+
+    if yielded and tickflow_error is None:
+        return
+    if asset_type == "stock":
+        # 股票仍保持原语义: 抛异常就抛, 空帧就静默。
+        if tickflow_error is not None:
+            raise tickflow_error
+        return
+
+    # v0.3.90 (用户 m52225): ETF/指数的免费日K兜底。
+    #
+    # 自定义日K插件(fuyao/tdxquant)只服务 a-share, 对 etf/index 一律空手而归;
+    # 而 TickFlow 免费档/证书失效时整站不可达(本机实测
+    # `[SSL: UNEXPECTED_EOF_WHILE_READING]`), 于是 ETF/指数日K**没有任何来源**,
+    # 盘后管道在 repair_known_data 抛「数据源未返回 ... 的修补日K (510300)」
+    # 直接死掉 —— ETF 全量 / enriched 定版 / 情绪周期 / 模拟盘结算一次都不跑。
+    # 这里只做「TickFlow 已经失败或空手」之后的抢救, TickFlow 正常时行为完全不变。
+    free_frames = list(free_daily.iter_free_daily_frames(
+        symbols, start_time=start_time, end_time=end_time,
+        data_dir=_data_dir_for_free(), on_chunk_done=on_chunk_done,
+    ))
+    if not free_frames:
+        if tickflow_error is not None:
+            raise tickflow_error
+        logger.warning("TickFlow 与免费源都未返回 %s 日K (%d 只)", asset_type, len(symbols))
+        return
+    logger.warning("TickFlow 取 %s 日K%s, 已改由免费源(腾讯)兜底 %d 批",
+                   asset_type,
+                   f"失败 ({tickflow_error})" if tickflow_error is not None else "返回空结果",
+                   len(free_frames))
+    for frame in free_frames:
+        if not frame.is_empty():
+            yield frame
+
+
+def _iter_tickflow_daily_frames(
+    symbols: list[str], capset: CapabilitySet, *,
+    start_time: datetime, end_time: datetime, asset_type: str = "stock", on_chunk_done=None,
+):
+    """TickFlow 日K批量取数 (原 iter_daily_frames 主体)。"""
     if not capset.has(Cap.KLINE_DAILY_BATCH):
         raise DailySourceUnavailableError("当前日K数据源不可用, 请检查数据源配置")
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH, default_batch=100)
@@ -380,47 +565,99 @@ def sync_and_persist_daily_batch(
     if not symbols:
         return _finalize(0)
 
-    provider_name = preferences.get_daily_data_provider()
+    # 严格按偏好契约链顺序遍历; tickflow 由下方原逻辑单独处理。
+    chain = [
+        str(name).strip().lower()
+        for name in preferences.resolve_provider_chain("daily_data_provider")
+    ]
+    provider_name = chain[0] if chain else "tickflow"
     if provider_name != "tickflow":
         from app.data_providers import custom as custom_sources
-        if custom_sources.provider_has_dataset(provider_name, "daily"):
-            provider = custom_sources.get_provider(provider_name)
-            end_time = end_date or datetime.now()
-            days = count or 365
-            start_time = start_date or (end_time - timedelta(days=days))
-            iter_daily = getattr(provider, "iter_daily", None)
-            if callable(iter_daily):
 
-                def _tracking_chunks(chunks):
-                    for df in chunks:
-                        if not df.is_empty() and "symbol" in df.columns:
-                            seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
-                        yield df
+        candidate_names = [name for name in chain if name != "tickflow"]
+        for name in candidate_names:
+            # 每个候选独立统计; seen 决定 _finalize 的 zero 判定, 切换源必须重置。
+            seen = set()
+            failed_syms = []
+            try:
+                if not custom_sources.provider_has_dataset(name, "daily"):
+                    logger.warning("候选日K数据源 %s 未声明 daily, 尝试下一个", name)
+                    continue
+                provider = custom_sources.get_provider(name)
+                end_time = end_date or datetime.now()
+                days = count or 365
+                start_time = start_date or (end_time - timedelta(days=days))
+                iter_daily = getattr(provider, "iter_daily", None)
+                if callable(iter_daily):
+                    # v0.3.84 (用户 m47157): 流式拉取中途抛错不再让已取批次全部作废。
+                    #
+                    # 原实现让 provider 的异常直接冒出 `_persist_daily_chunks`, 结果是
+                    # staging 里已经写好的整批日K连同已成功的标的被无条件丢弃(见
+                    # `_persist_daily_chunks` 的 finally rmtree), 进而把盘后管道在
+                    # sync_daily 阶段打死 —— 之后 enriched 定版 / regime / 结算全不跑,
+                    # 日K与情绪周期就永远停在盘中快照上。
+                    # 现在把异常收敛成「本轮缺一部分标的」: 已取到的批次照常提交,
+                    # 失败标的通过 failed_out 上浮给调用方记缺陷。
+                    # v0.3.84 (用户 m47157): 流式拉取中途抛错不再让已取批次全部作废。
+                    stream_error: list[str] = []
 
-                return _finalize(_persist_daily_chunks(
-                    _tracking_chunks(iter_daily(
+                    def _tracking_chunks(chunks):
+                        try:
+                            for df in chunks:
+                                if not df.is_empty() and "symbol" in df.columns:
+                                    seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
+                                yield df
+                        except Exception as e:  # noqa: BLE001
+                            stream_error.append(f"{type(e).__name__}: {e}")
+                            logger.warning("日K流式拉取中断, 已取批次照常落盘: %s", e)
+
+                    written = _persist_daily_chunks(
+                        _tracking_chunks(iter_daily(
+                            symbols,
+                            start_time=start_time,
+                            end_time=end_time,
+                            on_chunk_done=on_chunk_done,
+                        )),
+                        repo,
+                    )
+                    # provider 自己记下的失败标的(扶摇 429/网络)与流中断都算缺口。
+                    provider_failed = getattr(provider, "_last_failed_symbols", None) or []
+                    for sym in provider_failed:
+                        if sym not in failed_syms:
+                            failed_syms.append(sym)
+                    if stream_error and not failed_syms:
+                        # 流中断但没具体名单: 把整轮请求里未入库的标的当缺口上报。
+                        for sym in requested:
+                            if sym not in seen and sym not in failed_syms:
+                                failed_syms.append(sym)
+                else:
+                    df = provider.get_daily(
                         symbols,
                         start_time=start_time,
                         end_time=end_time,
                         on_chunk_done=on_chunk_done,
-                    )),
-                    repo,
-                ))
-            df = provider.get_daily(
-                symbols,
-                start_time=start_time,
-                end_time=end_time,
-                on_chunk_done=on_chunk_done,
-            )
-            if df.is_empty():
-                return _finalize(0)
-            if "symbol" in df.columns:
-                seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
-            repo.append_daily(df)
-            d = repo.store.data_dir.as_posix()
-            repo.refresh_view("kline_daily", f"{d}/kline_daily/**/*.parquet")
-            return _finalize(df.height)
-        # 自定义源未配置 daily → 回退 TickFlow
+                    )
+                    written = 0
+                    if not df.is_empty():
+                        if "symbol" in df.columns:
+                            seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
+                        repo.append_daily(df)
+                        d = repo.store.data_dir.as_posix()
+                        repo.refresh_view("kline_daily", f"{d}/kline_daily/**/*.parquet")
+                        written = df.height
+            except Exception as e:  # noqa: BLE001 — 单源失败切下一个候选
+                logger.warning("自定义日K源 %s 同步失败: %s", name, e)
+                continue
+            # 与主源既有语义一致: 只要本轮走完就算成功 —— 即使 iter_daily
+            # 中途异常也是 "已取批次照常落盘 + failed_out 上浮", 不算源失败。
+            if name == provider_name:
+                return _finalize(written)
+            # 备用源只有实际写入数据才算接管成功; written == 0 时继续试下一源。
+            if written > 0:
+                logger.info("日K同步由备用源 %s 提供(主源 %s 失败)", name, provider_name)
+                return _finalize(written)
+            logger.warning("日K源 %s 同步未取得数据 (written=%s), 尝试备用源", name, written)
+        # 所有自定义源失败 → 回退 TickFlow
 
     if not capset.has(Cap.KLINE_DAILY_BATCH):
         _log_cap_unavailable("daily", "日K同步")
@@ -488,8 +725,6 @@ def _persist_daily_chunks(chunks, repo: KlineRepository) -> int:
                 subset=["symbol", "date"], keep="last"
             )
             repo.append_daily(merged)
-            for part in target_dir.glob("part-stream-*.parquet"):
-                part.unlink(missing_ok=True)
     finally:
         shutil.rmtree(root, ignore_errors=True)
         with contextlib.suppress(OSError):
@@ -1547,6 +1782,7 @@ def sync_and_persist_minute(
     *,
     asset_type: AssetType | None = None,
     repair_date: date | None = None,
+    repair_end: date | None = None,
 ) -> int:
     """同步分钟 K 并存到 Parquet。返回写入行数。
 
@@ -1556,6 +1792,8 @@ def sync_and_persist_minute(
     on_chunk_done(current, total) 每个 chunk 完成后回调。
     force_full_days=True 时强制回溯 days 自然日 (不增量补, 用于个股补齐历史)。
     repair_date 指定北京时间的单日窗口，只补缺失记录，返回实际新增根数。
+    repair_end 把补拉窗口延到该日收盘 (与 repair_date 一起用时按区间补，用于
+    盘后一次性补齐连续多日的缺口 — 少发几轮请求, 写入仍是 missing_only 幂等)。
     未指定资产类型时按维表拆分股票/ETF，分别取数、落盘与刷新视图。
     """
     if not symbols:
@@ -1571,7 +1809,7 @@ def sync_and_persist_minute(
                     written += sync_and_persist_minute(
                         group, repo, capset, days=days, on_chunk_done=on_chunk_done,
                         extend_backward=extend_backward, force_full_days=force_full_days,
-                        asset_type=asset, repair_date=repair_date,
+                        asset_type=asset, repair_date=repair_date, repair_end=repair_end,
                     )
             return written
         asset_type = "stock"
@@ -1606,7 +1844,8 @@ def sync_and_persist_minute(
 
     if repair_date is not None:
         start_time = datetime.combine(repair_date, clock_time(9, 25), CN_TZ)
-        end_time = min(datetime.combine(repair_date, clock_time(15, 5), CN_TZ), now)
+        end_day = repair_end or repair_date
+        end_time = min(datetime.combine(end_day, clock_time(15, 5), CN_TZ), now)
         if end_time <= start_time:
             return 0
     else:

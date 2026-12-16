@@ -105,6 +105,12 @@ export interface XueqiuOrderResult {
   /** 成交时间与成交价 (已成交时才有) — v0.3.80 */
   filled_at?: string | null
   fill_price?: number | null
+  /** 已成交卖单的已实现盈亏 (FIFO, 含买卖费用; 买入单没有) — v0.3.107 */
+  realized_pnl?: number | null
+  /** 已实现盈亏率 (百分比, 如 5.23 表示 +5.23%) — v0.3.107 */
+  pnl_pct?: number | null
+  /** 已实现部分对应的买入成本 (含费) — v0.3.107 */
+  pnl_cost?: number | null
   /**
    * 组合这次对这只票的动作: prev_weight → target_weight (v0.3.80, 用户 m44929 第三条)。
    * 界面显示「组合 50.34%→0%」, 一眼看出组合是在卖还是在买。
@@ -162,6 +168,27 @@ export interface XueqiuGate {
   sleep_seconds: number
 }
 
+/** 后台实际跑成什么节奏 (v0.3.83, 用户 m46478 / m46516)。
+ *
+ * 间隔可以设到 10 秒之后, 「设了多少」和「实际跑了多少」会分叉:
+ * 连续出错会自适应翻倍退避, 单轮耗时过大也会把真实周期拖长。界面把四项一起显示,
+ * 用户才不会以为关掉退避不了问题。
+ */
+export interface XueqiuCadence {
+  /** 配置里的间隔 (已夹紧到 [10, 86400]) */
+  configured_seconds: number
+  /** 退避之后本轮真正用的间隔 */
+  effective_seconds: number
+  /** 允许的最小间隔 (秒) */
+  min_seconds: number
+  /** 上一轮 tick 实际耗时 (秒), 还没跑过为 null */
+  last_tick_elapsed: number | null
+  /** 距下一轮还有几秒 */
+  next_in_seconds: number | null
+  /** 连续出错的轮数 (0 = 正常) */
+  fail_streak: number
+}
+
 export interface XueqiuStatus {
   config: XueqiuConfig
   targets: XueqiuTarget[]
@@ -169,6 +196,8 @@ export interface XueqiuStatus {
   last_tick_at: number | null
   last_error: string | null
   gate?: XueqiuGate | null
+  /** 实际轮询节奏 — v0.3.83 */
+  cadence?: XueqiuCadence | null
   /** 浏览器登录窗口的实时状态 — v0.3.72 (用户 m41668 第二条) */
   login?: XueqiuLoginState | null
 }

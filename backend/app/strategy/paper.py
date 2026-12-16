@@ -147,6 +147,35 @@ def _now_iso() -> str:
     return cn_now().isoformat()
 
 
+def _clock_of(ts: str | None) -> str:
+    """从 ISO 时间戳取 HH:MM:SS (v0.3.97, 用户 m03448)。
+
+    台账 `ts` 形如 `2026-12-08T09:41:38.384092+08:00`。取不到合法时刻时返回空串,
+    调用方据此回退成只显示日期 —— 绝不编造时间。
+    """
+    s = str(ts or "")
+    if len(s) < 19 or s[10] not in " T":
+        return ""
+    clock = s[11:19]
+    if not (clock[0:2].isdigit() and clock[3:5].isdigit() and clock[6:8].isdigit()
+            and clock[2] == ":" and clock[5] == ":"):
+        return ""
+    return clock
+
+
+def _first_ts(rows: list[dict], key: str, *, earliest: bool) -> str:
+    """在若干行里挑出最早/最晚的时间戳 (空串跳过), 全空时返回空串。
+
+    v0.3.97 (用户 m03448): 「今日已清仓」一行可能由多批买入/多笔卖出合成,
+    要显示的是「最早那批买在几点」与「最后一笔卖在几点」。
+    """
+    stamps = [str(r.get(key) or "") for r in rows]
+    stamps = [s for s in stamps if _clock_of(s)]
+    if not stamps:
+        return ""
+    return min(stamps) if earliest else max(stamps)
+
+
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
 
@@ -703,8 +732,12 @@ def replay_positions(
     """由台账重放推导 (持仓, 现金)。纯函数 — 重建与校验的唯一权威实现。
 
     持仓结构: {symbol: {asset_type, qty, avg_cost, available_qty,
-                        lots: [{date: 'YYYY-MM-DD', qty}]}}
+                        lots: [{date: 'YYYY-MM-DD', ts: ISO 时间戳, qty}]}}
     corp_action 行: 数量乘 factor、成本除以 factor、日期归属保持原 buy_date。
+
+    v0.3.97 (用户 m03448): lots 增加 ts —— 台账 fills.jsonl 一直有精确到
+    微秒的 `ts`, 但重放只取了 `date`, 于是「持仓明细」的买入时间只能显示到日。
+    ts 缺失/为空时保留空串, 读取方回退到 date。
     """
     acc = get_account(data_dir, account_id)
     cash = float(acc["initial_cash"]) if acc else 0.0
@@ -737,7 +770,20 @@ def replay_positions(
             total_cost = pos["avg_cost"] * pos["qty"] + qty * price + fee
             pos["qty"] += qty
             pos["avg_cost"] = round(total_cost / pos["qty"], 6) if pos["qty"] else 0.0
-            pos["lots"].append({"date": f.get("date", ""), "qty": qty})
+            lot = {
+                "date": f.get("date", ""),
+                # 台账里的成交时间戳 (精确到秒/微秒); 老台账可能没有 ts
+                "ts": str(f.get("ts") or ""),
+                "qty": qty,
+            }
+            # v0.3.98 (用户 m04234): 排队成交的批次记住「什么时候开始排队」。
+            # 涨停封死时买入不是当场成交, 入账发生在收盘结算, `ts` 自然是 15:xx/16:xx。
+            # 展示层靠 queued_at 把「16:37 买入」改写为「09:34 排队 → 16:37 成交」,
+            # 否则用户以为买入时间记错了。普通成交不带这个键 (老结构与新结构一致)。
+            queued = str(f.get("queued_at") or "")
+            if queued:
+                lot["queued_at"] = queued
+            pos["lots"].append(lot)
         else:
             cash += qty * price - fee
             pos = positions.get(symbol)
@@ -790,13 +836,168 @@ def _available_of(pos: dict, today: str | None = None) -> int:
     return int(sum(lot["qty"] for lot in pos["lots"] if lot["date"] < today))
 
 
+def lot_view(lots: list[dict] | None) -> list[dict]:
+    """持仓批次的展示口径 (v0.3.97, 用户 m03448)。
+
+    台账 `fills.jsonl` 一直记录精确到微秒的成交时间 (`ts`), 但持仓明细原先把
+    批次压成只有 `date`, 界面上看不出「几点几分买的」。这里把每一批的
+    日期 + 时间一起给前端: `date` 保留 YYYY-MM-DD (T+1 判定与老前端都靠它),
+    `ts` 是原样时间戳, `time` 是 HH:MM:SS (老台账无 ts 时为空串)。
+
+    不改动 `pos["lots"]` 的结构 (T+1 / FIFO / 除权全按 date 走), 只是多带字段。
+    """
+    out: list[dict] = []
+    for lot in lots or ():
+        ts = str(lot.get("ts") or "")
+        queued = str(lot.get("queued_at") or "")
+        out.append({
+            "date": str(lot.get("date") or ""),
+            "ts": ts,
+            "time": _clock_of(ts),
+            "qty": lot.get("qty"),
+            # v0.3.98 (用户 m04234): 排队成交批次 —— 「几点挂单」与「几点入账」分开给,
+            # 前端才能写出「09:34 排队 → 16:37 成交」。普通成交为空串。
+            "queued_at": queued,
+            "queued_time": _clock_of(queued),
+        })
+    return out
+
+
+def queue_view(order: dict) -> dict | None:
+    """订单的「排队板」展示口径 (v0.3.98, 用户 m04234)。
+
+    用户原话: 「涨停板买不进去, 就时间显示出来, 只不过是排队中」—— 涨跌停封死时
+    单子不会当场成交, 而是挂到收盘结算才按板价入账。订单列表原来只显示 `reason`
+    里那句「买不进」, 没有任何时间信息, 用户不知道自己是几点挂上去的。
+
+    返回:
+      - `state`: `queued`(还在排) / `filled`(排队后成交) / `expired`(排到收盘没开板作废)
+      - `queued_at` / `queued_time`: 挂单时刻 (ISO / HH:MM:SS)
+      - `filled_at` / `filled_time`: 排队成交时刻 (未成交为空串)
+      - `limit`: 封住的板价
+      - `label`: 一句话说明, 前端可直接放 title
+
+    非排队单返回 None —— 前端据此完全不渲染这块, 普通订单的界面与老版本一致。
+    """
+    queued = str(order.get("board_queued_at") or "")
+    if not queued:
+        return None
+    status = str(order.get("status") or "")
+    filled_at = str(order.get("filled_at") or "")
+    if status == "filled" and filled_at:
+        state = "filled"
+    elif status == "expired":
+        state = "expired"
+    else:
+        state = "queued"
+    limit = order.get("board_limit")
+    limit_txt = f"{float(limit):.2f}" if limit is not None else "--"
+    side_txt = "涨停" if order.get("side") == "buy" else "跌停"
+    queued_clock = _clock_of(queued)
+    if queued_clock == "09:30:00" and bool(order.get("postponed")):
+        # 顺延单: 原下单日是更早的交易日, 开盘 09:30:00 是「次日重试」的复位时刻。
+        # 只写 09:30:00 会让人以为今天早上才挂的单, 所以把复位那一天一起写出来。
+        queued_clock = f"顺延至 {queued[5:10]} {queued_clock}"
+    filled_time = _clock_of(filled_at) if state == "filled" else ""
+    # v0.3.101 (用户 m07641): 排队中炸板成交的真实价。老文案一律写「按涨停板 X 成交」,
+    # 于是 000592 那张单界面写 6.59、账上却是 6.4832 —— 用户看到的就是「判断不出来」。
+    # 有真实成交价且与板价不同时, 用真实价说人话; 缺字段的老单保持原文案不变。
+    try:
+        fill_price = float(order["fill_price"]) if order.get("fill_price") is not None else None
+    except (TypeError, ValueError):
+        fill_price = None
+    board_basis = str(order.get("board_basis") or "")
+    off_board = (
+        state == "filled"
+        and fill_price is not None
+        and fill_price > 0
+        and (limit is None or abs(fill_price - float(limit)) > 1e-6)
+    )
+    if state == "filled":
+        if off_board:
+            when = f"{filled_time} " if filled_time and filled_time >= "09:30:00" else "收盘结算 "
+            lead = "开板" if board_basis == "intraday" else ""
+            label = f"{queued_clock} 挂单排队 → {when}{lead}按 {fill_price:.2f} 成交"
+        elif filled_time and filled_time >= "09:30:00":
+            label = f"{queued_clock} 挂单排队 → {filled_time} 按{side_txt}板 {limit_txt} 成交"
+        else:
+            # 老台账里有 ts 落在凌晨(如 02:47)的结算行 —— 那是落盘时刻不是成交时刻,
+            # 摆出来反而误导, 直接说「收盘按板价成交」。
+            filled_time = ""
+            label = f"{queued_clock} 挂单排队 → 收盘按{side_txt}板 {limit_txt} 成交"
+    elif state == "expired":
+        label = f"{queued_clock} 挂单排队, 全天封死到收盘未开板, 当日作废"
+    else:
+        label = f"{queued_clock} 起挂单排队中, 封在{side_txt}板 {limit_txt}"
+    return {
+        "state": state,
+        "queued_at": queued,
+        "queued_time": _clock_of(queued),
+        "filled_at": filled_at if state == "filled" else "",
+        "filled_time": filled_time,
+        "limit": float(limit) if limit is not None else None,
+        # 真实成交价与判据来源: 前端据此区分「按板价成交」与「盘中炸板按实时价成交」。
+        "fill_price": fill_price,
+        "basis": board_basis or None,
+        "off_board": off_board,
+        "label": label,
+    }
+
+
+def fill_queue_view(fill: dict) -> dict | None:
+    """成交台账行的「排队成交」口径 (v0.3.98, 用户 m04234)。
+
+    台账 `ts` 是入账时刻 —— 涨停排队的单子入账在收盘结算 (15:xx/16:xx),
+    直接展示会让人以为「16:37 才买入」。这里把挂单时刻摆到前面。
+
+    非排队成交返回 None。
+    """
+    queued = str(fill.get("queued_at") or "")
+    if not queued:
+        return None
+    ts = str(fill.get("ts") or "")
+    filled_time = _clock_of(ts)
+    # v0.3.101 (用户 m07641): 同一张单可能「排队中炸板, 按实时价成交」—— 台账价与
+    # 板价不同时如实写成交价, 不再一律说「收盘按板价成交」(两者会自相矛盾)。
+    try:
+        fill_price = float(fill["price"]) if fill.get("price") is not None else None
+    except (TypeError, ValueError):
+        fill_price = None
+    limit = fill.get("board_limit")
+    off_board = (
+        fill_price is not None
+        and fill_price > 0
+        and (limit is None or abs(fill_price - float(limit)) > 1e-6)
+    )
+    if off_board:
+        when = f"{filled_time} " if filled_time and filled_time >= "09:30:00" else "收盘结算 "
+        label = f"{_clock_of(queued)} 挂单排队 → {when}按 {fill_price:.2f} 成交"
+    elif filled_time and filled_time >= "09:30:00":
+        label = f"{_clock_of(queued)} 挂单排队 → {filled_time} 成交"
+    else:
+        # 老台账里有 ts 落在凌晨(如 02:47)的结算行 —— 那是落盘时刻不是成交时刻,
+        # 摆出来反而误导, 直接说「收盘成交」。
+        filled_time = ""
+        label = f"{_clock_of(queued)} 挂单排队 → 收盘按板价成交"
+    return {
+        "queued_at": queued,
+        "queued_time": _clock_of(queued),
+        "filled_at": ts,
+        "filled_time": filled_time,
+        "limit": float(limit) if limit is not None else None,
+        "fill_price": fill_price,
+        "off_board": off_board,
+        "label": label,
+    }
+
+
 def _append_fill(data_dir: Path, fill: dict, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
     p = _fills_path(data_dir, account_id)
     with PAPER_LOCK, p.open("a", encoding="utf-8") as f:
         f.write(json.dumps(fill, ensure_ascii=False) + "\n")
 
 
-def _materialize(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
+def _materialize(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, dict]:
     """由台账重建 positions.json (每次成交后调用, 保持物化缓存与台账一致)。"""
     positions, _cash = replay_positions(data_dir, account_id=account_id)
     acc = get_account(data_dir, account_id)
@@ -808,6 +1009,7 @@ def _materialize(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
         _root(data_dir, account_id) / "positions.json",
         json.dumps({"updated_at": _now_iso(), "positions": positions}, ensure_ascii=False, indent=2),
     )
+    return positions
 
 
 def rebuild_positions(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, dict]:
@@ -852,6 +1054,10 @@ def _fill_order(
 
     # 涨跌停检查 (基于上一交易日 raw close; 无上日收盘则跳过检查 — 新股/数据缺失)
     prev = _prev_close(data_dir, symbol, asset_type, day)
+    up = down = None
+    # v0.3.101 (用户 m07641): 排队中的板单被打穿时 (炸板 / 撬板), 这一刻就是真的
+    # 排到队了 —— 记下来, 成交后要把「排板成交」的痕迹写回订单/台账/文案。
+    board_intraday = False
     if prev is not None:
         up, down = limit_prices(prev, symbol, asset_type)
         if side == "buy" and price >= up:
@@ -870,6 +1076,13 @@ def _fill_order(
             if board_price is None:
                 return None
             price = float(board_price)  # 当日开过板: 按跌停价成交
+        elif order.get("board_queued_at"):
+            # 已排队的板单在盘中被打穿 (炸板 / 撬板) —— 这一刻真的排到队了。
+            # v0.3.101 (用户 m07641): 老代码在这里什么都不做, 于是订单永远没有
+            # `board_filled`, 台账不带 `queued_at`, 而展示层又因为存在
+            # `board_queued_at` 把它渲染成「按涨停板 6.59 成交」——实际成交 6.4832。
+            # 用户看到的正是「明明炸过板、明明成交了, 界面却写买不进 + 板价」。
+            board_intraday = True
 
     fee = buy_fee(qty, price, acc["commission_pct"]) if side == "buy" else sell_fee(qty, price, acc["commission_pct"], acc["stamp_tax_pct"])
     gross = qty * price
@@ -908,6 +1121,10 @@ def _fill_order(
             _expire(data_dir, order, f"可卖数量被更早的待成交卖出单占用: 可卖 {avail}, 先到 {pending_sell}", account_id)
             return None
 
+    if board_intraday:
+        # 契约校验都过了才标: 资金不足被拒的单不该带「排板成交」痕迹。
+        _mark_intraday_board_fill(order, side, price, day=day, up=up, down=down)
+
     fill = {
         "seq": int(datetime.now().timestamp() * 1000),
         "ts": _now_iso(),
@@ -926,6 +1143,21 @@ def _fill_order(
         # 老台账没有这个键, 读取方一律 .get("detail") 判空。
         "detail": dict(order["detail"]) if isinstance(order.get("detail"), dict) else None,
     }
+    # v0.3.98 (用户 m04234): 排队成交的留痕。涨停/跌停排队的单子只在收盘结算时
+    # 才按板价入账, `ts` 因此是 15:xx/16:xx, 用户看到「16:37 买入」以为时间错了。
+    # 把挂单时刻与板价一起写进台账, 展示层就能写「13:42 挂单排队 → 16:35 成交」。
+    #
+    # 判据用 board_filled (只有真按板价成交才置真) 而不是 board_queued_at ——
+    # 排队中途被判「当日作废」的单也会留 board_queued_at, 但它不会再成交;
+    # 停牌顺延的 pending 单可能跨日, 那样 queued_at 就是上一日, 不能拿来解释今天这笔。
+    # 普通即时成交不加任何键, 台账结构与老版本逐字节一致。
+    queued_at = str(order.get("board_queued_at") or "")
+    if order.get("board_filled") and queued_at[:10] == day:
+        fill["queued_at"] = queued_at
+        fill["board_filled"] = True
+        fill["board_limit"] = (
+            float(order["board_limit"]) if order.get("board_limit") is not None else None
+        )
     _append_fill(data_dir, fill, account_id)
 
     order["status"] = "filled"
@@ -986,29 +1218,243 @@ def _expire(data_dir: Path, order: dict, reason: str, account_id: str = DEFAULT_
     save_order(data_dir, order, account_id)
 
 
-def _board_opened(bar: dict | None, side: str, limit_price: float) -> bool:
-    """当日有没有开过板 (决定「挂在板上能不能成交」)。
+# 分钟线要跑到这个时刻之后才足以判「挂单之后一直封死」(v0.3.99, 用户 m04935)。
+# 尾盘集合竞价 (14:57 起) 不产生连续分钟成交, 留 2 分钟余量。
+_MINUTE_BOARD_FULL_UNTIL = _time(14, 55)
 
-    买单被涨停挡住时, 只有盘中有人以低于涨停价成交过 (当日最低价 < 涨停价) 才可能
-    轮到我们; 一字板全天封死则买不进, 反之跌停一字板卖不出。high/low 缺失时退回用
-    收盘价比较 (老数据/精简分区)。
+
+def _minute_board_opened(
+    data_dir: Path,
+    symbol: str,
+    asset_type: str,
+    day: str,
+    side: str,
+    limit_price: float,
+    since: str,
+    *,
+    allow_partial: bool = False,
+) -> bool | None:
+    """**挂单时刻之后**有没有开过板 (分钟级)。返回 None = 分钟线不足以判定。
+
+    v0.3.99 (用户 m04935): 老口径只看当日日线 low < 涨停价, 等于「全天任何时点开过板
+    都算我们排到了」—— 14:27 才挂的涨停买单, 只要当天早盘曾探到板下就照样收盘成交,
+    用户看到的结果是「挂单之后一路一字封死, 为什么还能买到」。真实排板只能吃到挂单
+    之后的成交机会, 所以判据必须带上 since。
+
+    宁可返回 None 让调用方退回日线口径, 也不在分钟线残缺时给出「未开板」——
+    12-04 / 12-08 这类只灌到 09:5x 的分区会把活单误判成作废。
+
+    v0.3.101 (用户 m07641): ``allow_partial=True`` 给**只读提示**用 (pending_today_hint)。
+    盘中分区本来就只写到当前分钟, 按「必须跑到 14:55」把守会让盘中永远退回日线口径 ——
+    用户原话「排队过程中不应该也是有实时价格的吗, 应该能判断出来成交的啊」。只读路径
+    用已写出的分钟判「截至现在开没开过板」是安全的 (它不撮合、不改状态); 撮合/结算
+    路径必须保持 ``allow_partial=False``, 否则盘中读到半截分区就会提前成交。
+
+    v0.3.103 (用户 m08613 复核): 判据是**非对称**的 —— 半截分区不能证明「一直封死」,
+    却能证明「挂单后开过板」。分区只跑到 14:37 时, 13:30 挂单之后确实有一根 `low` 跌
+    破板价, 这就是排到队的直接证据, 不该因为「没跑满 14:55」把活单判死 (v0.3.102 的
+    订正脚本就因此把 5 张真实成交的单误作废了)。所以: 看到开板 → 直接 True; 看不到
+    开板且分区不全 → None (交给调用方按「无法确认」处理); 只有分区跑满且没开板 → False。
     """
+    if side not in ("buy", "sell") or limit_price is None:
+        return None
+    clock = str(since or "")[11:19]
+    if len(clock) != 8:
+        return None
+    try:
+        hh, mm, ss = (int(x) for x in clock.split(":"))
+    except ValueError:
+        return None
+    sub = "kline_etf_minute" if asset_type == "etf" else "kline_minute"
+    path = data_dir / sub / f"date={day}" / "part.parquet"
+    if not path.exists():
+        return None
+    try:
+        df = (
+            pl.read_parquet(path, columns=["symbol", "datetime", "high", "low"])
+            .filter(pl.col("symbol") == symbol)
+            .drop_nulls(subset=["datetime"])
+        )
+    except Exception as e:  # noqa: BLE001 — 分钟表 schema 变体多, 判不了就退回日线
+        logger.warning("paper minute board check failed %s %s: %s", symbol, day, e)
+        return None
+    if df.is_empty():
+        return None
+    last = df["datetime"].max()
+    full_day = last is not None and last.time() >= _MINUTE_BOARD_FULL_UNTIL
+    try:
+        since_dt = datetime.combine(_date.fromisoformat(day), _time(hh, mm, ss))
+    except ValueError:
+        return None
+    after = df.filter(pl.col("datetime") >= since_dt)
+    if after.is_empty():
+        return None
+    if side == "buy":
+        low = after["low"].min()
+        opened = low is not None and float(low) < float(limit_price) - 1e-6
+    else:
+        high = after["high"].max()
+        opened = high is not None and float(high) > float(limit_price) + 1e-6
+    if opened:
+        # 已写出的分钟里就有开板 → 排到队了, 与分区是否跑到收盘无关。
+        return True
+    if not allow_partial and not full_day:
+        # 半截分区证明不了「一直封死」, 交给调用方按「无法确认」处理。
+        return None
+    return False
+
+
+def _queued_from_open(since: str) -> bool:
+    """挂单时刻是否不晚于当日开盘 (09:30)。
+
+    `next_open` 这类隔日单在开盘那一刻就已进场排队, 此时「当日开过板」与「挂单后开过
+    板」等价, 分钟线缺失也能用日线判。盘中才挂的单 (10:27、14:19 …) 不行 —— 日线
+    说不出开板发生在它之前还是之后。
+    """
+    clock = str(since or "")[11:19]
+    if len(clock) != 8:
+        return False
+    return clock <= "09:30:00"
+
+
+def _board_opened(
+    bar: dict | None,
+    side: str,
+    limit_price: float,
+    *,
+    data_dir: Path | None = None,
+    symbol: str = "",
+    asset_type: str = "stock",
+    day: str = "",
+    since: str = "",
+    basis: dict | None = None,
+    allow_partial: bool = False,
+) -> bool:
+    """有没有开过板 (决定「挂在板上能不能成交」)。
+
+    买单被涨停挡住时, 只有盘中有人以低于涨停价成交过 (最低价 < 涨停价) 才可能轮到
+    我们; 一字板全天封死则买不进, 反之跌停一字板卖不出。
+
+    v0.3.99 (用户 m04935): 给了 `since`(挂单时刻) 且有分钟线时, 只认**挂单之后**的
+    开板 —— 早盘开过板、之后一路封死到收盘的单不该成交。分钟线缺失/不完整时退回
+    日线口径 (老行为), 不因数据缺陷误杀订单。传入 `basis` 字典可取得本次判据来源
+    (`{"kind": "minute"|"daily"}`), 供 reason 文案区分。
+
+    v0.3.101 (用户 m07641): ``allow_partial`` 透传给 `_minute_board_opened`, 只给
+    只读提示路径用 (盘中分区不全也能按已写出的分钟判)。
+
+    v0.3.102 (用户 m08613): 日线兜底必须带上 `since` 的约束。日线 ``low`` 是**全天**
+    最低价, 它只能证明「全天都没离开过板价」(→ 一定作废), 不能证明「离开板价发生在
+    挂单之后」。老实现把日线 `low < 涨停价` 直接当「排到队了」, 于是分钟分区一旦缺失
+    (sina 整轮取数失败那种), 10:27 挂的涨停买单到收盘 15:51 照样按板价成交 ——
+    用户看到的正是「收盘过后肯定不能成交」。现在: 日线证明全封死 → False; 日线看到
+    开过板但缺分钟证据 → 也算 False, 并把 ``basis["kind"]`` 标成 ``daily_unconfirmed``,
+    让调用方写清「分钟线缺失, 无法确认挂单后开板, 按当日作废」。
+
+    唯一例外是 ``_queued_from_open``: 09:30 就在队里的隔日单, 全天开过板等价于挂单后
+    开过板, 日线口径可以直接给成交 (否则分钟分区缺失会把所有 `next_open` 单误杀)。
+
+    v0.3.103 (用户 m08613 复核): `_minute_board_opened` 改成非对称判据后, 半截分区里
+    已经看到的开板直接返回 True(不再 None), 所以上面这条「分钟线缺失就作废」的兜底
+    只在**真的没有证据**时生效。
+    """
+    if basis is not None:
+        basis["kind"] = "daily"
+    minute_unknown = False
+    if limit_price is not None and since and data_dir is not None and symbol and day:
+        minute = _minute_board_opened(
+            data_dir, symbol, asset_type, day, side, float(limit_price), since,
+            allow_partial=allow_partial,
+        )
+        if minute is not None:
+            if basis is not None:
+                basis["kind"] = "minute"
+            return minute
+        minute_unknown = True
     if not bar or limit_price is None:
         return False
     if side == "buy":
         ref = bar.get("low")
         if ref is None:
             ref = bar.get("close")
-        return ref is not None and float(ref) < float(limit_price) - 1e-6
-    ref = bar.get("high")
-    if ref is None:
-        ref = bar.get("close")
-    return ref is not None and float(ref) > float(limit_price) + 1e-6
+        opened = ref is not None and float(ref) < float(limit_price) - 1e-6
+    else:
+        ref = bar.get("high")
+        if ref is None:
+            ref = bar.get("close")
+        opened = ref is not None and float(ref) > float(limit_price) + 1e-6
+    if opened and minute_unknown:
+        # 日线只说明「当天开过板」, 说不出是什么时刻。只有挂单时刻不晚于开盘时, 「全天
+        # 开过板」才等价于「挂单后开过板」(next_open 这类隔日单从 09:30 起就在队里);
+        # 盘中才挂的单缺分钟证据就不给成交 (宁可当日作废, 也不给假收益)。
+        if _queued_from_open(since):
+            if basis is not None:
+                basis["kind"] = "daily"
+            return True
+        if basis is not None:
+            basis["kind"] = "daily_unconfirmed"
+        return False
+    return opened
 
 
 # 涨跌停「当日作废」写进 reason 的固定片段 —— paper_auto 的冷却判断靠它识别
 # 「这只票当天根本没买到, 明天重新选到应该还能买」。
 LIMIT_EXPIRE_NOTE = "当日作废"
+
+
+def _queue_start_of(order: dict, day: str | None) -> str:
+    """排队单「排上队」的时刻 (v0.3.98, 用户 m04234)。
+
+    涨停排队单在结算路径才成交, 台账 `ts` 是 15:xx/16:xx, 用户会误以为
+    「16:37 才买入」。真正的挂单时刻是下单那一刻: 当日单直接用 `created_at`;
+    `next_open` 这类隔日单用当日开盘 (09:30) —— 隔日作废规则下不会再有更早的情形。
+    """
+    created = str(order.get("created_at") or "")
+    if day and created[:10] == day:
+        return created
+    if day:
+        return f"{day}T09:30:00+08:00"
+    return created or _now_iso()
+
+
+def _mark_intraday_board_fill(
+    order: dict,
+    side: str,
+    price: float,
+    *,
+    day: str,
+    up: float | None,
+    down: float | None,
+) -> None:
+    """盘中排队单被打穿 (炸板 / 撬板) 时的成交留痕 (v0.3.101, 用户 m07641)。
+
+    用户原话: 「盘中是炸板过的啊, 挂单涨停板没买到的话, 排队过程中不应该也是有实时
+    价格的吗, 应该能判断出来成交的啊。」
+
+    真实缺陷: 排队单在盘中被打穿那一刻, 快照价已经低于涨停价, `_fill_order` 的
+    `price >= up` 分支不再成立, 于是走的是**普通即时成交** —— 订单永远拿不到
+    `board_filled`, 台账不带 `queued_at`, 而 `queue_view` 只看「有 board_queued_at
+    且已成交」就渲染成「按涨停板 6.59 成交」, 实际成交 6.4832。界面上写着「买不进」,
+    账上却已经买了 —— 这就是用户看到的「判断不出来」。
+
+    这里把「确实排到队了」这件事写回订单 (board_filled / board_basis="intraday" /
+    reason), 成交价保持**当时的真实成交价**, 不再冒充板价。
+
+    只认当天排的队: 跨日的 `board_queued_at` 属于历史遗留 (v0.3.66 起当日作废),
+    不能拿来解释今天的普通成交, 否则台账又会多出一段假排队。
+    """
+    if str(order.get("board_queued_at") or "")[:10] != day:
+        return
+    board = up if side == "buy" else down
+    order["board_filled"] = True
+    order["board_basis"] = "intraday"
+    if board is not None:
+        order["board_limit"] = float(board)
+    word, tail = ("涨停", "买不进") if side == "buy" else ("跌停", "卖不出")
+    limit_txt = f"{float(board):.2f}" if board is not None else "--"
+    order["reason"] = (
+        f"触及{word} {limit_txt} {tail} (模拟); 盘中开板, 按 {price:.2f} 成交 (模拟排板)"
+    )
 
 
 def _queue_or_expire(
@@ -1046,10 +1492,33 @@ def _queue_or_expire(
     # 注意: 盘中 (settle=False) 绝不能去读当日日K 判断开没开板 —— 那个时候当日
     # 的 low/high 还没定型, 读了就是用「未来的最低价」回填当下, 属于前视偏差。
     # 盘中一律先挂着, 收盘结算 (settle=True) 时调用方把当日 bar 传进来再判。
-    if _board_opened(bar, side, limit_price):
+    # v0.3.98 (用户 m04234): 记住「什么时候排上队」与「封在哪个板价」。
+    # 涨停排队单不会当场成交, 真正入账发生在盘后结算, 台账 ts 会是 15:xx/16:xx ——
+    # 用户看到「16:37 买入」以为时间记错了; 实际是「上午挂单 → 全天封死排队 → 收盘按板价成交」。
+    # 这里把排队起始时刻钉住, 让展示层能写「09:34 排队 → 15:52 成交」。
+    #
+    # 起始时刻取「排上队那一刻」而不是 _now_iso(): 结算路径也会走本函数, 用 now 的话
+    # 一张盘中从未被撮合过的单会把「排队时间」记成 16:37 的结算时刻, 正好是要解释的那个假象。
+    # 已有的值不覆盖 —— 第一次排上队的时间才是真的。
+    if not order.get("board_queued_at"):
+        order["board_queued_at"] = _queue_start_of(order, day)
+    order["board_limit"] = float(limit_price)
+
+    basis: dict = {}
+    # 分钟级判据只能用在收盘结算 (settle=True): 盘中整日分钟分区还没写完, 拿它判「开没开过板」
+    # 就是读未来 —— 一张上午 10:30 挂的涨停单会因为下午 13:00 开过板而当场成交。
+    if _board_opened(
+        bar, side, limit_price,
+        data_dir=data_dir, symbol=str(order.get("symbol") or ""),
+        asset_type=str(order.get("asset_type") or "stock"), day=str(day or ""),
+        since=str(order.get("board_queued_at") or "") if settle else "",
+        basis=basis,
+    ):
         # 开过板 → 等价于「排涨停板 / 排队跌停出货」, 按板价成交 (不再叠加滑点)
-        order["reason"] = f"{reason}; 当日开过板, 按 {limit_price:.2f} 成交 (模拟排板)"
+        window = "挂单后" if basis.get("kind") == "minute" else "当日"
+        order["reason"] = f"{reason}; {window}开过板, 按 {limit_price:.2f} 成交 (模拟排板)"
         order["board_filled"] = True
+        order["board_basis"] = basis.get("kind") or "daily"
         return float(limit_price)
 
     if not settle:
@@ -1060,10 +1529,18 @@ def _queue_or_expire(
         save_order(data_dir, order, account_id)
         return None
 
+    if basis.get("kind") == "minute":
+        window = "挂单后一直封死到收盘"
+    elif basis.get("kind") == "daily_unconfirmed":
+        # v0.3.102 (用户 m08613): 分钟线缺失, 日线只看到「当天开过板」而说不出时刻。
+        # 挂单时刻在板上、之后一路封死是常态, 没有分钟证据就不给成交。
+        window = "当日分钟线缺失, 无法确认挂单后开过板"
+    else:
+        window = "全天封死未开板"
     _expire(
         data_dir,
         order,
-        f"{reason}; 全天封死未开板, {LIMIT_EXPIRE_NOTE} (隔日不再顺延, 由下一轮选股重新判断)",
+        f"{reason}; {window}, {LIMIT_EXPIRE_NOTE} (隔日不再顺延, 由下一轮选股重新判断)",
         account_id,
     )
     return None
@@ -1178,6 +1655,74 @@ def read_daily_bar(data_dir: Path, symbol: str, asset_type: str, day: str) -> di
         "high": float(row["high"]) if row.get("high") is not None else None,
         "low": float(row["low"]) if row.get("low") is not None else None,
     }
+
+
+def _latest_partition_date(data_dir: Path, asset_type: str) -> str | None:
+    """该表里最近一个日期分区的日期 (v0.3.87) —— 「最近一个交易日」的参照物。
+
+    不能直接用 `cn_today()` 判「今天有没有成交」: 收盘后过了零点、或者周末,
+    `cn_today()` 是一个根本不存在的交易日, 所有持仓都会被判成停牌/未定型。
+    用「分区里最大的日期」既能覆盖盘中 (当天分区已生成), 也能覆盖盘前/隔夜
+    (最大分区 = 上一个交易日)。
+    """
+    base = _daily_path(data_dir, asset_type)
+    try:
+        names = [p.name for p in base.iterdir() if p.is_dir() and p.name.startswith("date=")]
+    except Exception:  # noqa: BLE001 — 目录不可读就当没有分区
+        return None
+    if not names:
+        return None
+    return max(n[len("date="):] for n in names)
+
+
+def _has_daily_partition(data_dir: Path, asset_type: str, day: str) -> bool:
+    """day 这一天的日线分区是否存在 (v0.3.87)。
+
+    用来区分两种「这只票今天没有 bar」:
+      - 今天的分区根本还没生成 (盘前/未同步) → 全体都没 bar, 属于正常估值时机问题;
+      - 今天的分区已经在了, 但这只票不在里面 → 停牌。
+    只有后者才算停牌, 否则盘前也会把所有持仓误判成停牌。
+    """
+    try:
+        return (_daily_path(data_dir, asset_type) / f"date={day}" / "part.parquet").exists()
+    except Exception:  # noqa: BLE001 — 判不了就当不存在, 走旧的估值口径
+        return False
+
+
+def _stale_close(
+    data_dir: Path, symbol: str, asset_type: str, day: str, *, lookback: int = 60,
+) -> float | None:
+    """day 当天没有 bar 时, 取 day 之前最近一根 raw close (停牌估值用, v0.3.87)。
+
+    为什么需要它: 停牌股当天没有日线, `read_daily_bar` 返回 None, 老逻辑直接
+    回落到「成本价」—— 于是定版净值里它的市值等于成本, 而界面持仓表用的是
+    「最近一根收盘价」, 两个口径的差额会被整块算进「今日盈亏」。
+    2026-12-02 实测 (用户 m51095): 603030.SH 全筑股份自 12-01 停牌, 成本
+    2.6096 / 11-30 收盘 3.48, 23.14 万股的差额 201,419.35 全部计入当日
+    盈利, 「木反玄」账户当日收益被虚报成 +19.37%。
+
+    先只看尾部 lookback 个分区 (绝大多数停牌几天就复牌, 不必扫全表);
+    尾部找不到再退回全表扫描 —— 长期停牌也要给出正确估值。
+    """
+    base = _daily_path(data_dir, asset_type)
+    if not base.exists():
+        return None
+    try:
+        files, _ = _recent_daily_files(base, lookback)
+        if files:
+            df = (
+                scan_daily_parquet(files)
+                .filter((pl.col("symbol") == symbol) & (pl.col("date") < _date.fromisoformat(day)))
+                .filter(pl.col("close").is_not_null())
+                .sort("date")
+                .select(pl.col("close").last())
+                .collect()
+            )
+            if not df.is_empty() and df["close"][0] is not None:
+                return float(df["close"][0])
+    except Exception as e:  # noqa: BLE001 — 估值降级, 不阻断结算
+        logger.warning("paper stale_close 尾部读取失败 %s %s: %s", symbol, day, e)
+    return _prev_close(data_dir, symbol, asset_type, day)
 
 
 def _prev_close(data_dir: Path, symbol: str, asset_type: str, day: str) -> float | None:
@@ -1438,13 +1983,36 @@ def pending_today_hint(
         out["note"] = "今天下的单已过开盘价打印时刻, 本日不成交, 顺延到下一交易日"
     elif not out["fillable"]:
         # v0.3.66: 不再是「继续排队」—— 当天没开板就作废
-        opened = _board_opened(bar, side, out["up"] if side == "buy" else out["down"])
+        # v0.3.99: 有分钟线时只认「挂单之后」的开板, 早盘开过、之后封死不算
+        # v0.3.101 (用户 m07641): 只读提示走 allow_partial —— 盘中分区本来就只写到
+        # 当前分钟, 也照样按已写出的分钟判「截至现在开没开过板」, 用户在排队过程中就能
+        # 看到「刚炸过板, 已经按实时价成交」。撮合/结算路径不受影响 (仍要求全天分区)。
+        since = str(order.get("board_queued_at") or _queue_start_of(order, day))
+        basis: dict = {}
+        opened = _board_opened(
+            bar, side, out["up"] if side == "buy" else out["down"],
+            data_dir=data_dir, symbol=symbol, asset_type=asset_type, day=day,
+            since=since, basis=basis, allow_partial=True,
+        )
         if opened:
             out["fillable"] = True
             board = out["up"] if side == "buy" else out["down"]
-            out["note"] = f"今日开过板, 盘后按 {'涨停' if side == 'buy' else '跌停'}价 {board} 成交"
+            window = "挂单后开过板" if basis.get("kind") == "minute" else "今日开过板"
+            # 注意: 这里仍是**未成交**的挂起单 —— 分钟线记下了开板, 但盘中快照没在
+            # 那一刻轮询到 (否则早已由 evaluate_intraday 按实时价成交)。结算路径
+            # 据此按板价入账, 所以文案只说「盘后成交」, 不说「已成交」。
+            out["note"] = (
+                f"{window}, 盘后按 {'涨停' if side == 'buy' else '跌停'}价 {board} 成交"
+            )
         else:
-            out["note"] = "今日全天封死, 收盘结算时当日作废 (隔日不再顺延, 明天重新选股)"
+            if basis.get("kind") == "minute":
+                window = "挂单后一直封死到收盘"
+            elif basis.get("kind") == "daily_unconfirmed":
+                # v0.3.102 (用户 m08613): 分钟线缺失时不再拿日线 low 冒充「排到队了」。
+                window = "当日分钟线缺失, 无法确认挂单后开过板"
+            else:
+                window = "今日全天封死"
+            out["note"] = f"{window}, 收盘结算时当日作废 (隔日不再顺延, 明天重新选股)"
     elif out["fillable"]:
         out["note"] = f"今日按 {raw:.2f} 可成交, 盘后结算时入账"
     return out
@@ -1595,11 +2163,16 @@ def daily_nav(
     positions: dict[str, dict] | None = None,
     cash: float | None = None,
 ) -> dict | None:
-    """某日定版净值 {date, cash, mv, nav}; 缺行情的持仓按成本计 (保守, 留痕调用方)。
+    """某日定版净值 {date, cash, mv, nav, suspended?}; 当日无行情的持仓按「最近一根收盘价」计。
 
     v0.3.61: 新增 positions / cash 两个可选入参, 用于按「该日 as-of 状态」定版
     (见 as_of_state)。不传则仍读当前物化持仓与账户现金 —— 那只对「结算当天」
     正确, 补历史日期必须传入 as-of 值。
+
+    v0.3.87 (用户 m51095): 当日无 bar 的持仓**不再按成本价估值**, 改成取 day
+    之前最近一根 raw close (停牌日市值不变), 只有连历史收盘价都取不到时才
+    退回成本价。定版行额外带 `suspended: [symbol, ...]` 与 `suspended_mv`,
+    让「今日盈亏」能被解释成「停牌不动」而不是凭空多出来的盈利。
     """
     acc = get_account(data_dir, account_id)
     if acc is None:
@@ -1609,16 +2182,27 @@ def daily_nav(
     if cash is None:
         cash = float(acc["cash"])
     prices = price_map if price_map is not None else latest_prices_from_daily(data_dir, day, account_id)
-    missing = [s for s, p in positions.items() if p["qty"] > 0 and s not in prices]
-    if missing:
-        logger.warning("paper nav %s: 缺行情按成本计: %s", day, missing)
     mv = 0.0
+    suspended: list[str] = []
+    suspended_mv = 0.0
     for symbol, pos in positions.items():
         if pos["qty"] <= 0:
             continue
-        price = prices.get(symbol, pos["avg_cost"])
+        price = prices.get(symbol)
+        if price is None:
+            price = _stale_close(data_dir, symbol, pos.get("asset_type", "stock"), day)
+            if price is not None:
+                suspended.append(symbol)
+                suspended_mv += pos["qty"] * price
+            else:
+                price = pos["avg_cost"]
+                logger.warning("paper nav %s: %s 无当日行情且无历史收盘, 按成本计", day, symbol)
         mv += pos["qty"] * price
-    return {"date": day, "cash": round(float(cash), 2), "mv": round(mv, 2), "nav": round(float(cash) + mv, 2)}
+    out = {"date": day, "cash": round(float(cash), 2), "mv": round(mv, 2), "nav": round(float(cash) + mv, 2)}
+    if suspended:
+        out["suspended"] = sorted(suspended)
+        out["suspended_mv"] = round(suspended_mv, 2)
+    return out
 
 
 def recompute_nav_days(
@@ -1736,6 +2320,12 @@ def overview(
             logger.warning("paper overview 最近收盘价不可用, 降级成本价: %s", e)
             hist = {}
 
+    # 「最新交易日」的分区日期 (按资产类型分别取): 用来判定每只持仓今天有没有
+    # 成交。盘中当天分区已生成 → 等于今天; 盘前/收盘后跨零点/周末 → 上一个交易日。
+    latest_day: dict[str, str | None] = {}
+    for at in {p.get("asset_type", "stock") for p in positions.values() if p["qty"] > 0}:
+        latest_day[at] = _latest_partition_date(data_dir, at)
+
     today = cn_today().isoformat()
     # 今日买入的含费成本 (每标的): 今天才建的仓, 今日盈亏的基准是**买入价**而不是
     # 昨收 —— 昨收到买入价这一段发生在建仓之前, 算进今天会凭空造出几万块的假亏损。
@@ -1777,6 +2367,28 @@ def overview(
             price = info.get("last")
         last = price if price is not None else pos["avg_cost"]
         priced = price is not None
+        # 停牌判定 (v0.3.87, 用户 m51095): 这只票的最后一根日线早于「最新交易日」
+        # → 最新那个交易日里它没有成交, 价格不可能变化。老逻辑仍按「昨收 → 最新价」
+        # 算它的今日盈亏, 停牌股会把自己停牌前最后一根与倒数第二根的差额重复算进
+        # 「今天」, 而且市值口径与定版净值 (曾按成本价) 打架。
+        # 参照物必须是「分区里最大日期」而不是 `cn_today()`: 收盘后过了零点、周末,
+        # `cn_today()` 根本不是交易日, 用它判会让所有票都不算停牌。
+        # 判定只看日线分区, **不看有没有实时快照** (v0.3.87 第二版): 盘中路径
+        # `price_map` 一定不为空, 而停牌股在实时快照里往往还给着停牌前的旧价
+        # (看起来「有价」), 早先写成 `if price_map is None` 会让盘中完全识别不出
+        # 停牌, 同一只票盘中不标、盘后标 —— 两端表现还不一致 (2026-12-03 实测
+        # 本机盘中 603030.SH `suspended=False`、NAS 盘后 `True`)。
+        at = pos.get("asset_type", "stock")
+        ref_day = latest_day.get(at) or today
+        last_bar_date = str(info.get("date") or "")
+        stale = bool(last_bar_date) and last_bar_date < ref_day
+        if stale and info.get("last") is not None:
+            # 停牌期间市值必须冻结在停牌前最后一根收盘 —— 实时快照里给的旧价
+            # 有时是停牌前那一天的开盘/中间价, 用它估值会和定版净值 (daily_nav
+            # 走 _stale_close) 又不一致, 那正是 v0.3.87 要消掉的裂缝。
+            price = float(info["last"])
+            last = price
+            priced = True
         # 昨收: 实时价对应「上一个交易日的收盘」; 日线口径则取倒数第二根。
         # 日线最新一根若就是今天(盘中未定型 bar), 昨收要退到再前一根。
         if price_map is not None:
@@ -1803,8 +2415,14 @@ def overview(
         row_day_pnl = None
         basis_value = 0.0
         if old_qty > 0 and prev and prev > 0:
-            row_day_pnl = (row_day_pnl or 0.0) + old_qty * (last - prev)
-            basis_value += old_qty * float(prev)
+            if stale:
+                # 停牌 (当天无成交): 价格不可能变, 今日盈亏恒 0。
+                # 老逻辑会拿「停牌前最后一根」与「再前一根」的差额当今天的涨跌,
+                # 等于把停牌前的行情重算一遍 (v0.3.87)。
+                row_day_pnl = 0.0
+            else:
+                row_day_pnl = (row_day_pnl or 0.0) + old_qty * (last - prev)
+                basis_value += old_qty * float(prev)
         if new_qty > 0:
             row_day_pnl = (row_day_pnl or 0.0) + new_qty * (last - cost_unit)
             basis_value += new_qty * cost_unit
@@ -1819,8 +2437,14 @@ def overview(
             "qty": pos["qty"],
             "avg_cost": pos["avg_cost"],
             "last_price": round(last, 4),
-            "price_date": info.get("date") if price_map is None else None,
+            # 停牌行必须给 price_date: 前端徽标的悬浮说明要显示「现价取停牌前
+            # 最后一根收盘 (哪一天)」。盘中路径 price_map 非空, 原先一律给 None,
+            # 导致最需要解释的停牌行反而看不到日期 (v0.3.88)。
+            "price_date": info.get("date") if (price_map is None or stale) else None,
             "priced": priced,
+            # 停牌 (今天没有日线, 用停牌前最后一根收盘估值): 前端可以据此打标,
+            # 「今日盈亏」对这些行恒为 0 (v0.3.87, 用户 m51095)。
+            "suspended": stale,
             "market_value": round(pos["qty"] * last, 2),
             "pnl": round(pos["qty"] * (last - pos["avg_cost"]), 2),
             "pnl_pct": round((last / pos["avg_cost"] - 1) * 100, 2) if pos["avg_cost"] else 0.0,
@@ -1832,6 +2456,11 @@ def overview(
             "day_pnl_pct": (round(row_day_pnl / basis_value * 100, 2)
                             if row_day_pnl is not None and basis_value > 0 else None),
             "available_qty": _available_of(pos, today),
+            # v0.3.97 (用户 m03448): 持仓明细要看到「几时几分买的」, 把批次原样
+            # 连同时间戳一起给前端 (老台账无 ts 时 time 为空串, 前端只显示日期)。
+            "lots": lot_view(pos.get("lots")),
+            "open_date": (pos.get("lots") or [{}])[0].get("date") if pos.get("lots") else None,
+            "open_ts": (pos.get("lots") or [{}])[0].get("ts") if pos.get("lots") else None,
         })
     # 仓位占比: 分母 = 现金 + 持仓市值 (循环结束后 mv 已是终值, 这里统一补)
     total = float(acc["cash"]) + mv
@@ -1888,6 +2517,10 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
     这样「汇合明细」里也能看到当时为什么买、什么条件触发卖。
     依据来自 `fill["detail"]` (由 `create_order(detail=...)` 透传),
     老台账没有该键时为 None, 不影响其余字段。
+
+    v0.3.97 (用户 m03448): 开仓/平仓两端补精确时间 —— `open_ts`/`close_ts`
+    取成交台账成交那一刻的 `ts` (精确到秒/微秒), `open_time`/`close_time` 是
+    HH:MM:SS。老台账没有 ts 时为空串, 前端只显示日期 (与改动前一致)。
     """
     fills = [f for f in load_fills(data_dir, account_id) if f.get("kind", "fill") == "fill"]
     lots: dict[str, list[dict]] = {}
@@ -1896,7 +2529,10 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
         symbol = f["symbol"]
         if f["side"] == "buy":
             lots.setdefault(symbol, []).append({
-                "date": f["date"], "qty": int(f["qty"]),
+                "date": f["date"],
+                "ts": str(f.get("ts") or ""),
+                "queued_at": str(f.get("queued_at") or ""),
+                "qty": int(f["qty"]),
                 "cost": float(f["price"]) * int(f["qty"]) + float(f.get("fee", 0)),
                 "detail": f.get("detail"),
             })
@@ -1905,6 +2541,8 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
         proceeds_unit = float(f["price"]) - float(f.get("fee", 0)) / max(int(f["qty"]), 1)
         pool = lots.get(symbol, [])
         close_detail = f.get("detail")
+        close_ts = str(f.get("ts") or "")
+        close_queued = str(f.get("queued_at") or "")
         while remain > 0 and pool:
             lot = pool[0]
             take = min(lot["qty"], remain)
@@ -1915,6 +2553,17 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
                 "symbol": symbol,
                 "open_date": lot["date"],
                 "close_date": f["date"],
+                # v0.3.97: 精确到时分秒的成交时刻 (老台账无 ts → 空串)
+                "open_ts": lot.get("ts") or "",
+                "close_ts": close_ts,
+                "open_time": _clock_of(lot.get("ts")),
+                "close_time": _clock_of(close_ts),
+                # v0.3.98 (用户 m04234): 排队成交的回合把挂单时刻也带出去,
+                # 否则涨跌停那笔看着像「收盘后才买 / 卖了」。
+                "open_queued_ts": lot.get("queued_at") or "",
+                "close_queued_ts": close_queued,
+                "open_queued_time": _clock_of(lot.get("queued_at")),
+                "close_queued_time": _clock_of(close_queued),
                 "qty": take,
                 "pnl": round(pnl, 2),
                 "pnl_pct": round(pnl / cost_part * 100, 2) if cost_part else 0.0,
@@ -1930,22 +2579,96 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
     return rounds
 
 
+def fill_realized_pnl(
+    data_dir: Path,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+) -> dict[str, dict]:
+    """按卖出成交的订单号汇总已实现盈亏 (FIFO, 含买卖费用) — v0.3.107 (用户 m12573)。
+
+    雪球跟单的「跟单记录」要显示每一笔卖单赚了/亏了多少。口径与 `round_trips`
+    一致: 买入成本 = price*qty + fee, 卖出净额 = price*qty - fee, 按 FIFO 消耗
+    买入批次; 同一订单有多笔成交时累加。买入单没有已实现盈亏, 不出现在结果里。
+
+    返回 {order_id: {"pnl", "pnl_pct", "cost", "proceeds", "qty"}};
+    pnl_pct 为百分比 (pnl / cost * 100), cost 为 0 时记 0.0。
+    """
+    try:
+        fills = [f for f in load_fills(data_dir, account_id) if f.get("kind", "fill") == "fill"]
+    except Exception as e:  # noqa: BLE001 — 展示口径, 读失败返回空
+        logger.warning("fill_realized_pnl 读台账失败: %s", e)
+        return {}
+    lots: dict[str, list[dict]] = {}
+    agg: dict[str, dict] = {}
+    for f in fills:
+        symbol = f.get("symbol")
+        qty = int(f.get("qty") or 0)
+        if not symbol or qty <= 0:
+            continue
+        price = float(f.get("price") or 0.0)
+        fee = float(f.get("fee", 0) or 0)
+        if f.get("side") == "buy":
+            lots.setdefault(symbol, []).append({"qty": qty, "cost": price * qty + fee})
+            continue
+        oid = str(f.get("order_id") or "").strip()
+        if not oid:
+            continue
+        proceeds_unit = price - fee / qty
+        remain = qty
+        pool = lots.get(symbol, [])
+        cost_part = 0.0
+        proceeds_part = 0.0
+        while remain > 0 and pool:
+            lot = pool[0]
+            take = min(lot["qty"], remain)
+            part = lot["cost"] * take / lot["qty"]
+            cost_part += part
+            proceeds_part += proceeds_unit * take
+            lot["qty"] -= take
+            lot["cost"] -= part
+            remain -= take
+            if lot["qty"] <= 0:
+                pool.pop(0)
+        acc = agg.setdefault(oid, {"pnl": 0.0, "cost": 0.0, "proceeds": 0.0, "qty": 0})
+        acc["pnl"] += proceeds_part - cost_part
+        acc["cost"] += cost_part
+        acc["proceeds"] += proceeds_part
+        acc["qty"] += qty - remain
+    out: dict[str, dict] = {}
+    for oid, acc in agg.items():
+        cost = acc["cost"]
+        out[oid] = {
+            "pnl": round(acc["pnl"], 2),
+            "pnl_pct": round(acc["pnl"] / cost * 100, 2) if cost > 0 else 0.0,
+            "cost": round(cost, 2),
+            "proceeds": round(acc["proceeds"], 2),
+            "qty": acc["qty"],
+        }
+    return out
+
+
 def closed_today(
     data_dir: Path,
     price_map: dict[str, float] | None = None,
     account_id: str = DEFAULT_ACCOUNT_ID,
 ) -> list[dict]:
-    """今日全部卖光的标的 (v0.3.61, 用户 m37052: 仿同花顺手机版「今日已清仓」)。
+    """今日已卖出标的的已实现盈亏 (v0.3.61, 用户 m37052; v0.3.105 用户 m12552:
+    部分卖出的标的也纳入, 已实现部分按卖出股数计价)。
 
-    为什么需要: 持仓表只显示「当前还有」的票, 当天刚卖完的票一卖掉就从界面上
-    消失, 用户看不到它**今天赚了多少、这趟总共赚了多少**。
+    为什么需要: 持仓表只显示「当前还有」的票, 当天卖出的部分不落在持仓表里,
+    用户看不到它**今天赚了多少、这趟总共赚了多少**。
+
+    v0.3.105: 原逻辑把「还有剩余持仓」的票整只排除, 导致部分卖出的已实现盈亏
+    在「今日已清仓」卡里完全看不到, 卡片合计与账户级 day_pnl 对不上。现在
+    只要当天有卖出就列进来, `still_held`/`remaining_qty` 标明剩余持仓 (剩余
+    部分的浮动盈亏在持仓表里)。
 
     每个元素返回:
       symbol/name/asset_type、qty(今日卖出股数)、open_date(本轮建仓日)、
       close_date(清仓日=今天)、avg_cost(卖出部分的买入成本均价)、
       sell_price(今日卖出均价)、pnl(这趟总盈亏, 含费用)、pnl_pct、
       day_pnl(今日盈亏: 卖出净额 − 昨收×股数, 当日买入再卖出的部分用买入价)、
-      day_pnl_pct、reasons(触发卖出的原因列表, 来自 fill.detail.trigger/reason)
+      day_pnl_pct、still_held/remaining_qty(是否还有剩余持仓/剩余股数)、
+      reasons(触发卖出的原因列表, 来自 fill.detail.trigger/reason)
 
     口径说明: 「今日盈亏」的基准是**昨收**, 不是成本价 —— 因为昨收之前的涨跌
     不属于今天的盈亏; 当天买入当天卖出的部分没有昨收, 基准用买入价。
@@ -1981,6 +2704,8 @@ def closed_today(
         if f["side"] == "buy":
             lots.setdefault(symbol, []).append({
                 "date": str(f.get("date") or ""),
+                "ts": str(f.get("ts") or ""),
+                "queued_at": str(f.get("queued_at") or ""),
                 "qty": qty,
                 "unit_cost": (price * qty + fee) / qty if qty else price,
                 "detail": f.get("detail"),
@@ -2002,6 +2727,12 @@ def closed_today(
                 closed.setdefault(symbol, []).append({
                     "date": today,
                     "open_date": lot["date"],
+                    # v0.3.97 (用户 m03448): 卖出/买入两端的精确时刻
+                    "open_ts": lot.get("ts") or "",
+                    "close_ts": str(f.get("ts") or ""),
+                    # v0.3.98 (用户 m04234): 排队成交那端的挂单时刻
+                    "open_queued_ts": lot.get("queued_at") or "",
+                    "close_queued_ts": str(f.get("queued_at") or ""),
                     "qty": take,
                     "cost_part": cost_part,
                     "proceeds_part": proceeds_part,
@@ -2014,11 +2745,12 @@ def closed_today(
             if lot["qty"] <= 0:
                 pool.pop(0)
 
-    # 当前还有持仓的票不算「已清仓」(部分卖出留在持仓表里)
-    open_symbols = {
-        s for s, p in load_positions(data_dir, account_id).items() if p["qty"] > 0
+    # 今天有卖出的票全部纳入; 仍有剩余持仓的票标记 remaining_qty/still_held
+    # (v0.3.105 用户 m12552: 部分卖出的已实现盈亏也要进卡片, 否则对不上 day_pnl)
+    open_qty = {
+        s: int(p["qty"]) for s, p in load_positions(data_dir, account_id).items() if p["qty"] > 0
     }
-    symbols = [s for s in closed if s not in open_symbols]
+    symbols = list(closed)
     if not symbols:
         return []
 
@@ -2061,6 +2793,17 @@ def closed_today(
             "qty": qty,
             "open_date": min(r["open_date"] for r in rows),
             "close_date": today,
+            # v0.3.97 (用户 m03448): 最早那批买在几点 + 最后一笔卖在几点
+            "open_ts": _first_ts(rows, "open_ts", earliest=True),
+            "close_ts": _first_ts(rows, "close_ts", earliest=False),
+            "open_time": _clock_of(_first_ts(rows, "open_ts", earliest=True)),
+            "close_time": _clock_of(_first_ts(rows, "close_ts", earliest=False)),
+            # v0.3.98 (用户 m04234): 这两端若是涨停排队成交, 挂单时刻在这里;
+            # 没有排队时为空串, 前端仍按原来的「买入/卖出时间」显示。
+            "open_queued_ts": _first_ts(rows, "open_queued_ts", earliest=True),
+            "close_queued_ts": _first_ts(rows, "close_queued_ts", earliest=False),
+            "open_queued_time": _clock_of(_first_ts(rows, "open_queued_ts", earliest=True)),
+            "close_queued_time": _clock_of(_first_ts(rows, "close_queued_ts", earliest=False)),
             "avg_cost": round(cost_total / qty, 4) if qty else 0.0,
             "sell_price": round(proceeds_total / qty, 4) if qty else 0.0,
             "pnl": round(pnl, 2),
@@ -2068,6 +2811,8 @@ def closed_today(
             "day_pnl": round(day_pnl, 2),
             "day_pnl_pct": round(day_pnl / (cost_total or 1) * 100, 2) if cost_total else 0.0,
             "prev_close": round(float(prev), 4) if prev else None,
+            "still_held": bool(open_qty.get(symbol, 0) > 0),
+            "remaining_qty": int(open_qty.get(symbol, 0)),
             "hold_days": _days_between(min(r["open_date"] for r in rows), today),
             "reasons": [r["reason"] for r in rows if r["reason"]],
         })

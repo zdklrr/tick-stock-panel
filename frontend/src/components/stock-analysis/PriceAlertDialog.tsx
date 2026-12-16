@@ -113,6 +113,10 @@ export function PriceAlertDialog({
     if (prefs.feishu_webhook_url) configured.add('feishu')
     if (prefs.wecom_webhook_url) configured.add('wecom')
     if (prefs.custom_webhook_url) configured.add('custom')
+    if (prefs.dingtalk_webhook_url) configured.add('dingtalk')
+    if (prefs.telegram_bot_token && prefs.telegram_chat_id) configured.add('telegram')
+    if (prefs.pushplus_token) configured.add('pushplus')
+    if (prefs.qqbot_endpoint && prefs.qqbot_target_id) configured.add('qqbot')
     if (prefs.email_smtp_config?.host && prefs.email_smtp_config.from_address && prefs.email_smtp_config.to_addresses.length && (!prefs.email_smtp_config.username || prefs.email_smtp_password_set)) configured.add('email')
     setChannels((prefs.webhook_default_channels ?? []).filter(channel => configured.has(channel)))
   }, [prefs])
@@ -339,6 +343,10 @@ export function PriceAlertDialog({
                   { key: 'feishu', label: '飞书', configured: !!prefs?.feishu_webhook_url },
                   { key: 'wecom', label: '企业微信', configured: !!prefs?.wecom_webhook_url },
                   { key: 'custom', label: '第三方系统', configured: !!prefs?.custom_webhook_url },
+                  { key: 'dingtalk', label: '钉钉', configured: !!prefs?.dingtalk_webhook_url },
+                  { key: 'telegram', label: 'Telegram', configured: !!(prefs?.telegram_bot_token && prefs?.telegram_chat_id) },
+                  { key: 'pushplus', label: '微信', configured: !!prefs?.pushplus_token },
+                  { key: 'qqbot', label: 'QQ', configured: !!(prefs?.qqbot_endpoint && prefs?.qqbot_target_id) },
                   { key: 'email', label: '邮件', configured: !!(prefs?.email_smtp_config?.host && prefs.email_smtp_config.from_address && prefs.email_smtp_config.to_addresses.length && (!prefs.email_smtp_config.username || prefs.email_smtp_password_set)) },
                 ]).map(channel => (
                   <label key={channel.key} className={`inline-flex items-center gap-2 text-xs ${channel.configured ? 'text-foreground' : 'text-muted/60'}`}>

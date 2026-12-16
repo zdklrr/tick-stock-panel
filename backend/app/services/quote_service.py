@@ -905,19 +905,27 @@ class QuoteService:
         from app.services import preferences
 
         source_stamp = preferences.data_source_stamp()
-        provider_name = preferences.get_realtime_data_provider()
-        configured = str(preferences.load().get("realtime_data_provider") or "").strip().lower()
-        if configured and configured != "tickflow" and provider_name == "tickflow":
-            provider_name = configured
+        # 严格按偏好契约链顺序遍历; tickflow 只在链尾做顺序参考, 不自动回落。
+        chain = [
+            str(name).strip().lower()
+            for name in preferences.resolve_provider_chain("realtime_data_provider")
+        ]
+        primary = chain[0] if chain else "tickflow"
+        provider_name = primary
         demand = self._wanted_quotes()
         if provider_name != "tickflow":
             from app.data_providers import custom as custom_sources
-            if custom_sources.provider_has_dataset(provider_name, "realtime"):
+
+            candidate_names = [name for name in chain if name != "tickflow"]
+            for name in candidate_names:
+                if not custom_sources.provider_has_dataset(name, "realtime"):
+                    logger.warning("候选实时数据源 %s 未声明 realtime，尝试下一个", name)
+                    continue
                 try:
                     t0 = time.perf_counter()
                     now_ts = time.perf_counter()
-                    provider = custom_sources.get_provider(provider_name)
-                    records = provider.get_realtime()
+                    provider = custom_sources.get_provider(name)
+                    records = provider.get_realtime() or []
                     partial_assets = set()
                     fetch_symbols = getattr(provider, "get_realtime_symbols", None)
                     if callable(fetch_symbols):
@@ -930,7 +938,7 @@ class QuoteService:
                                     if supplement:
                                         records = records + supplement
                                         partial_assets.add(asset)
-                                except Exception as exc:  # noqa: BLE001 -- no cross-source fallback
+                                except Exception as exc:  # noqa: BLE001 -- keep records already fetched
                                     logger.warning("自定义源订阅行情补拉失败，保留已有数据: %s", exc)
                     # 指数补充: A 股快照通常不含指数。插件可选实现
                     # get_realtime_indices(symbols) 用独立端点补拉 (如 fuyao 指数快照);
@@ -958,11 +966,20 @@ class QuoteService:
                             logger.warning("自定义源指数行情拉取失败: %s", e)
                             replace_index_cache = False
                 except Exception as e:  # noqa: BLE001
-                    logger.warning("自定义实时行情拉取失败: %s", e)
-                    return
+                    logger.warning("自定义实时行情拉取失败 (%s): %s", name, e)
+                    continue
+                stock_symbols = {
+                    r.get("symbol") for r in records
+                    if r.get("symbol") in demand["stock"]
+                }
+                if not records or (demand["stock"] and not stock_symbols):
+                    logger.warning("候选实时数据源 %s 未返回个股行情，尝试备用源", name)
+                    continue
                 if preferences.data_source_stamp() != source_stamp:
                     logger.info("行情数据源配置已变化，跳过旧轮次发布")
                     return None
+                if name != primary:
+                    logger.info("实时行情由备用源 %s 提供(主源 %s 失败)", name, primary)
                 return self._process_full_market_records(
                     records,
                     t0=t0,
@@ -971,7 +988,7 @@ class QuoteService:
                     final_boundary_ms=final_boundary_ms,
                     **({"partial_assets": partial_assets} if partial_assets else {}),
                 )
-            logger.warning("所选实时数据源不可用或未声明 realtime，保留已有行情")
+            logger.warning("所选实时数据源及其备用源均不可用，保留已有行情")
             return None
 
         from app.tickflow.client import get_paid_realtime_client
@@ -2007,7 +2024,18 @@ class QuoteService:
             custom_secret = secrets_store.get_custom_webhook_secret()
             email_config = preferences.get_email_smtp_config()
             email_password = secrets_store.get_email_smtp_password()
-            if not any((feishu_url, wecom_url, custom_url, email_adapter.is_configured(email_config))):
+            dingtalk_url = preferences.get_dingtalk_webhook_url()
+            dingtalk_secret = preferences.get_dingtalk_webhook_secret()
+            telegram_token = preferences.get_telegram_bot_token()
+            telegram_chat = preferences.get_telegram_chat_id()
+            pushplus_token = preferences.get_pushplus_token()
+            qqbot_endpoint = preferences.get_qqbot_endpoint()
+            qqbot_target = preferences.get_qqbot_target_id()
+            if not any((
+                feishu_url, wecom_url, custom_url, email_adapter.is_configured(email_config),
+                dingtalk_url, telegram_token and telegram_chat, pushplus_token,
+                qqbot_endpoint and qqbot_target,
+            )):
                 return
 
             # 反查规则, 过滤出启用推送的事件
@@ -2059,6 +2087,29 @@ class QuoteService:
                         body,
                     )
                     enqueued += 1
+                if dingtalk_url and "dingtalk" in channels:
+                    _WEBHOOK_EXECUTOR.submit(
+                        webhook_adapter.send_dingtalk, dingtalk_url, title, body, dingtalk_secret)
+                    enqueued += 1
+                if telegram_token and telegram_chat and "telegram" in channels:
+                    _WEBHOOK_EXECUTOR.submit(
+                        webhook_adapter.send_telegram, telegram_token, telegram_chat, title, body)
+                    enqueued += 1
+                if pushplus_token and "pushplus" in channels:
+                    _WEBHOOK_EXECUTOR.submit(
+                        webhook_adapter.send_pushplus, pushplus_token, title, body)
+                    enqueued += 1
+                if qqbot_endpoint and qqbot_target and "qqbot" in channels:
+                    _WEBHOOK_EXECUTOR.submit(
+                        webhook_adapter.send_qqbot,
+                        qqbot_endpoint,
+                        preferences.get_qqbot_token(),
+                        preferences.get_qqbot_target_type(),
+                        qqbot_target,
+                        title,
+                        body,
+                    )
+                    enqueued += 1
             if enqueued:
                 logger.info("Webhook 已提交 %d 条 (异步投递, 按渠道独立投递, 失败记 WARNING)", enqueued)
         except Exception as e:  # noqa: BLE001
@@ -2079,7 +2130,18 @@ class QuoteService:
             wecom_url = preferences.get_wecom_webhook_url()
             custom_url = preferences.get_custom_webhook_url()
             custom_secret = secrets_store.get_custom_webhook_secret()
-            if not any((feishu_url, wecom_url, custom_url)):
+            dingtalk_url = preferences.get_dingtalk_webhook_url()
+            dingtalk_secret = preferences.get_dingtalk_webhook_secret()
+            telegram_token = preferences.get_telegram_bot_token()
+            telegram_chat = preferences.get_telegram_chat_id()
+            pushplus_token = preferences.get_pushplus_token()
+            qqbot_endpoint = preferences.get_qqbot_endpoint()
+            qqbot_target = preferences.get_qqbot_target_id()
+            if not any((
+                feishu_url, wecom_url, custom_url, dingtalk_url,
+                telegram_token and telegram_chat, pushplus_token,
+                qqbot_endpoint and qqbot_target,
+            )):
                 return
 
             enqueued = 0
@@ -2095,6 +2157,29 @@ class QuoteService:
                 if custom_url:
                     _WEBHOOK_EXECUTOR.submit(
                         webhook_adapter.send_custom, custom_url, "模拟盘成交", body, "paper_fill", ev, custom_secret)
+                    enqueued += 1
+                if dingtalk_url:
+                    _WEBHOOK_EXECUTOR.submit(
+                        webhook_adapter.send_dingtalk, dingtalk_url, "模拟盘成交", body, dingtalk_secret)
+                    enqueued += 1
+                if telegram_token and telegram_chat:
+                    _WEBHOOK_EXECUTOR.submit(
+                        webhook_adapter.send_telegram, telegram_token, telegram_chat, "模拟盘成交", body)
+                    enqueued += 1
+                if pushplus_token:
+                    _WEBHOOK_EXECUTOR.submit(
+                        webhook_adapter.send_pushplus, pushplus_token, "模拟盘成交", body)
+                    enqueued += 1
+                if qqbot_endpoint and qqbot_target:
+                    _WEBHOOK_EXECUTOR.submit(
+                        webhook_adapter.send_qqbot,
+                        qqbot_endpoint,
+                        preferences.get_qqbot_token(),
+                        preferences.get_qqbot_target_type(),
+                        qqbot_target,
+                        "模拟盘成交",
+                        body,
+                    )
                     enqueued += 1
             if enqueued:
                 logger.info("模拟盘 Webhook 已提交 %d 条 (异步投递, 失败记 WARNING)", enqueued)

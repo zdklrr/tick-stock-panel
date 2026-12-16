@@ -177,6 +177,20 @@ def _aggregate_daily(df: pl.DataFrame, index_pct_map: dict | None = None) -> pl.
     if "date" not in avail or "change_pct" not in avail:
         return pl.DataFrame()
 
+    # v0.3.84 (用户 m47157): 缺涨跌停信号列时必须喊出来。
+    # 下面 `pl.lit(0)` 的兜底本意是「该资产类型本就没有涨跌停」(指数/ETF),
+    # 但个股帧缺列意味着涨跌停信号根本没被注入(自定义信号没加载上 /
+    # instruments 空表), 结果会把 limit_up 静默写成 0 —— 本机 2026-11-02~11-27
+    # 整整 21 天就是这样落盘的, 界面上「涨停 0 家」既不像错也不报警, 用户只能
+    # 手动去市场环境点重算才恢复。这里明确告警, 让日志能直接定位。
+    missing_signal = [c for c in needed if c not in avail]
+    if "symbol" in df.columns and "signal_limit_up" not in avail:
+        logger.warning(
+            "regime aggregate: 个股帧缺涨跌停信号列 %s → limit_up/limit_down 将记 0 "
+            "(多半是自定义信号未加载或 instruments 为空, 请检查 user_data/custom_signals)",
+            missing_signal,
+        )
+
     if "consecutive_limit_ups" in avail and "symbol" in df.columns:
         df = with_prev_consecutive(df)
 
@@ -490,6 +504,20 @@ def run_regime_batch(repo, start: date, end: date) -> pl.DataFrame:
     # enriched 多日数据(优先缓存)。慢路径在每批内部完成过滤和日级聚合,
     # 避免把所有批次的个股明细同时保留到最终 group_by。
     df = repo.get_enriched_range(start, end)
+    # v0.3.84 (用户 m47157): 快路径的内存缓存可能**不含涨跌停信号列**。
+    # 缓存由 `compute_enriched_history_window` 产生, 涨跌停信号靠
+    # `compute_limit_signals` 注入, 而它要求 instruments 非空 —— 预热时
+    # instruments 还没加载就会静默跳过。这种帧交给 `_aggregate_daily` 会把
+    # limit_up/limit_down 全写成 0(本机 2026-11-02~11-27 共 21 天如此),
+    # 界面上「涨停 0 家」不报错, 用户唯一的出路是手动去市场环境点重算。
+    # 这里直接降级到慢路径: 它会现场用 instruments 重算信号列, 慢但正确。
+    if df is not None and not df.is_empty() and "signal_limit_up" not in df.columns:
+        logger.info(
+            "regime batch: 内存帧缺涨跌停信号列 [%s~%s] → 改走 scan 慢路径重算信号",
+            start,
+            end,
+        )
+        df = None
     if df is None or df.is_empty():
         logger.info("regime batch: enriched cache miss [%s~%s], fallback to scan", start, end)
         result = _scan_enriched_fallback(
@@ -625,11 +653,57 @@ def get_regime_coverage(data_dir: Path) -> dict:
     }
 
 
-def detect_stale_dates(data_dir: Path, repo) -> list[date]:
-    """检测 regime 已有但需要重算的天(enriched 被覆写)。
+def _partition_is_intraday_snapshot(part: Path, day: date) -> bool:
+    """该 enriched 日期分区是否仍是「尚未定版」的盘中快照。
 
-    用 mtime 比对: enriched 分区 parquet 的 mtime > regime parquet 的 mtime
-    → 该日 enriched 更新过, regime 需重算。
+    v0.3.84 (用户 m47157)。原 `detect_stale_dates` 只比 mtime: enriched 15:00:32
+    写入、regime 15:19:31 写入 → regime 更新, 判「不过期」, 于是用 15:00:29 盘中
+    快照算出来的涨停家数/情绪周期就一直不动了。
+
+    这里补数据质量判据: 分区里最大的 `quote_ts` 落在当天且早于 15:30 时, 它是盘中
+    快照。**但仅在它的收盘价与官方日线不一致时才需要重算** —— 923 实测 11-27 的
+    raw_close 与 kline_daily.close 逐笔完全相等 (5576/5576, max_abs_diff 0),
+    这种「快照时点晚于收盘、值已经是对的」不能反复重算, 否则每 30 分钟的补算
+    都会把同样的数字再算一遍。真正的价格修正由 `seal_after_close` 里的
+    `_prune_stale_price_partitions` 负责删除分区并重建。
+
+    读不到 quote_ts 或日K (老分区/列缺失) 时返回 False, 保持原行为不动。
+    """
+    try:
+        from app.services.data_integrity import _is_snapshot, _quote_ts_max_ms
+
+        ts_ms = _quote_ts_max_ms(part.parent)
+        if ts_ms is None or not _is_snapshot(day, ts_ms):
+            return False
+    except Exception as e:  # noqa: BLE001 — 判据失败不得影响 regime 补算
+        logger.debug("盘中快照判据跳过 %s: %s", part, e)
+        return False
+
+    # 值级复核: 快照收盘价与官方日线是否一致 (不一致才说明需要重算)
+    try:
+        daily_p = part.parent.parent.parent / "kline_daily" / f"date={day.isoformat()}"
+        if not daily_p.exists():
+            return False
+        daily = pl.read_parquet(daily_p / "*.parquet", columns=["symbol", "close"])
+        enr = pl.read_parquet(part, columns=["symbol", "raw_close"])
+        joined = enr.join(daily, on="symbol", how="inner").drop_nulls()
+        if joined.is_empty():
+            return False
+        bad = joined.filter((pl.col("raw_close") - pl.col("close")).abs() > 0.005)
+        return not bad.is_empty()
+    except Exception as e:  # noqa: BLE001
+        logger.debug("盘中快照值级复核跳过 %s: %s", part, e)
+        return False
+
+
+def detect_stale_dates(data_dir: Path, repo) -> list[date]:
+    """检测 regime 已有但需要重算的天。
+
+    两条判据(任一命中即 stale):
+      1. enriched 分区 parquet 的 mtime > regime parquet 的 mtime
+         → 该日 enriched 更新过, regime 需重算。
+      2. enriched 分区仍是盘中快照 (`quote_ts` 早于 15:30)
+         → 该日 regime 若已算过, 用的是盘中数据, 必须重算 (v0.3.84)。
     """
     regime_p = regime_path(data_dir)
     if not regime_p.exists():
@@ -654,8 +728,11 @@ def detect_stale_dates(data_dir: Path, repo) -> list[date]:
         try:
             if part.stat().st_mtime > regime_mtime:
                 stale.append(d)
+                continue
         except OSError:
             continue
+        if _partition_is_intraday_snapshot(part, d):
+            stale.append(d)
     return sorted(stale)
 
 

@@ -60,7 +60,7 @@ def test_backfill_writes_only_missing_trading_days(monkeypatch, tmp_path):
     source_days = [date(2026, 11, 9) - timedelta(days=90 - i) for i in range(91)]
     # 本地只缺最近 11 天 (前 80 天都有)
     local_days = source_days[:-11]
-    _write_days(tmp_path, "kline_etf_daily", "510300", local_days)
+    _write_days(tmp_path, "kline_etf_daily", "510300.SH", local_days)
     _write_days(tmp_path, "kline_index_daily", "000300.SH", local_days)
 
     monkeypatch.setattr(idf, "fetch_tencent_daily", lambda ts, bars=idf._BARS: _tencent_rows(source_days))
@@ -152,7 +152,7 @@ def test_concurrent_calls_fetch_each_symbol_once(monkeypatch, tmp_path):
 
     # 本地数据停在昨天 → 落后 → 需要回补
     local_days = [date(2026, 11, 8) - timedelta(days=80 - i) for i in range(80)]
-    _write_days(tmp_path, "kline_etf_daily", "510300", local_days)
+    _write_days(tmp_path, "kline_etf_daily", "510300.SH", local_days)
     _write_days(tmp_path, "kline_index_daily", "000300.SH", local_days)
 
     source_days = [date(2026, 11, 9) - timedelta(days=90 - i) for i in range(91)]
@@ -175,7 +175,7 @@ def test_concurrent_calls_fetch_each_symbol_once(monkeypatch, tmp_path):
 
         def append_etf_daily(self, df) -> None:
             written["etf"] = written.get("etf", 0) + df.height
-            _write_days(tmp_path, "kline_etf_daily", "510300", source_days[-1:])
+            _write_days(tmp_path, "kline_etf_daily", "510300.SH", source_days[-1:])
 
         def append_index_daily(self, df) -> None:
             written["index"] = written.get("index", 0) + df.height
@@ -220,7 +220,7 @@ def test_pending_backoff_is_short_when_source_lags(monkeypatch, tmp_path):
 
     # 本地停在昨天, 源站也只给到昨天 (当天那根还没出)
     source_days = [date(2026, 11, 8) - timedelta(days=90 - i) for i in range(91)]
-    _write_days(tmp_path, "kline_etf_daily", "510300", source_days)
+    _write_days(tmp_path, "kline_etf_daily", "510300.SH", source_days)
     _write_days(tmp_path, "kline_index_daily", "000300.SH", source_days)
     monkeypatch.setattr(idf, "fetch_tencent_daily", lambda ts, bars=idf._BARS: _tencent_rows(source_days))
 
@@ -245,23 +245,23 @@ def test_pending_backoff_is_short_when_source_lags(monkeypatch, tmp_path):
     assert r["ok"] is True
     assert r["reason"] == "source-lagging"
     # 退避从 2 分钟起步, 连续失败逐级退到 15 分钟封顶
-    assert r["backoff"]["510300"] == idf._PENDING_RETRY * 2
+    assert r["backoff"]["510300.SH"] == idf._PENDING_RETRY * 2
     # 落后分支的冷却用退避表, 不是 30 分钟
-    assert r["backoff"]["510300"] < idf._REFETCH_COOLDOWN
+    assert r["backoff"]["510300.SH"] < idf._REFETCH_COOLDOWN
     # 退避期到了就该重取 (v0.3.44 是 30 分钟静默 → 用户 9:25 看到的还是昨天)
-    monkeypatch.setitem(idf._last_fetch_at, "510300", time.time() - (idf._PENDING_RETRY * 2 + 1))
-    assert idf._should_refetch("2026-11-08", "510300", force=False) is True
+    monkeypatch.setitem(idf._last_fetch_at, "510300.SH", time.time() - (idf._PENDING_RETRY * 2 + 1))
+    assert idf._should_refetch("2026-11-08", "510300.SH", force=False) is True
 
 
 def test_pending_backoff_caps_at_max(monkeypatch, tmp_path):
     """连续退避封顶在 `_PENDING_RETRY_MAX` (15 分钟), 不会无限增长。"""
     monkeypatch.setattr(idf, "_pending_backoff", {})
     for _ in range(20):
-        idf._pending_backoff["510300"] = min(
-            idf._pending_backoff.get("510300", idf._PENDING_RETRY) * 2,
+        idf._pending_backoff["510300.SH"] = min(
+            idf._pending_backoff.get("510300.SH", idf._PENDING_RETRY) * 2,
             idf._PENDING_RETRY_MAX,
         )
-    assert idf._pending_backoff["510300"] == idf._PENDING_RETRY_MAX
+    assert idf._pending_backoff["510300.SH"] == idf._PENDING_RETRY_MAX
 
 
 # ── 4. 请求路径不被拖死 ──────────────────────────────────
@@ -276,7 +276,7 @@ def test_fetch_budget_bounds_one_round(monkeypatch, tmp_path):
     monkeypatch.setattr(idf, "_inflight", set())
 
     local_days = [date(2026, 11, 8) - timedelta(days=80 - i) for i in range(80)]
-    _write_days(tmp_path, "kline_etf_daily", "510300", local_days)
+    _write_days(tmp_path, "kline_etf_daily", "510300.SH", local_days)
     _write_days(tmp_path, "kline_index_daily", "000300.SH", local_days)
 
     source_days = [date(2026, 11, 9) - timedelta(days=90 - i) for i in range(91)]

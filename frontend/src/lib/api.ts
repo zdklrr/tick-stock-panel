@@ -1475,10 +1475,60 @@ export interface PaperCompareRow {
 export type PaperOrderDetail = Record<string, unknown>
 
 /** FIFO 配对回合 (GET /api/paper/rounds): 开仓成本含买入费, 平仓净额扣卖出费 */
+/**
+ * v0.3.98 (用户 m04234): 涨跌停排队单的「挂单时刻」。
+ *
+ * 用户原话: 「涨停板买不进去, 就时间显示出来, 只不过是排队中,」
+ *
+ * 涨停/跌停封死时单子不会当场成交, 只在收盘结算按板价入账, 于是台账 `ts`
+ * 是 15:xx/16:xx。这个结构把「几点挂上去排队」和「几点成交」分开给出。
+ * 普通即时成交的订单/成交行没有这个字段 (null)。
+ */
+export interface PaperQueue {
+  /** queued=还在排队 / filled=排队后成交 (按板价或开板实时价) / expired=全天封死当日作废 */
+  state: 'queued' | 'filled' | 'expired'
+  /** 挂单排队的完整时间戳 */
+  queued_at: string
+  /** 挂单时刻 HH:MM:SS */
+  queued_time: string
+  /** 成交时间戳 (state=queued 时为空串) */
+  filled_at: string
+  /** 成交时刻 HH:MM:SS (state=queued 时为空串) */
+  filled_time: string
+  /** 排队时封住的板价 (涨停价/跌停价); 老订单缺字段时 null */
+  limit?: number | null
+  /**
+   * v0.3.101 (用户 m07641): 真实成交价。排队中炸板 (开板) 成交时它低于板价,
+   * 老版本没有这个字段, 展示层一律写「按涨停板 X 成交」就与账上价格矛盾。
+   */
+  fill_price?: number | null
+  /**
+   * v0.3.101: 判据来源。`intraday` = 盘中炸板按实时价成交;
+   * `minute`/`daily` = 收盘结算按板价成交; null = 老订单没有记录。
+   */
+  basis?: 'intraday' | 'minute' | 'daily' | null
+  /** v0.3.101: 成交价与板价不同 (排队中炸板按实时价成交)。老订单为 undefined */
+  off_board?: boolean
+  /** 后端拼好的一行说明, 如「09:34:13 挂单排队 → 15:52:42 按涨停板 6.07 成交」 */
+  label: string
+}
+
 export interface PaperRound {
   symbol: string
   open_date: string
   close_date: string
+  /** v0.3.97: 开仓/平仓成交那一刻的完整时间戳 (老台账为空串) */
+  open_ts?: string
+  close_ts?: string
+  /** v0.3.97: 上面两个时间戳的 HH:MM:SS 形式 (老台账为空串) */
+  open_time?: string
+  close_time?: string
+  /** v0.3.98 (用户 m04234): 开仓/平仓是排队成交时的挂单时间戳 */
+  open_queued_ts?: string
+  close_queued_ts?: string
+  /** v0.3.98: 挂单时刻 HH:MM:SS; 普通成交为空串 */
+  open_queued_time?: string
+  close_queued_time?: string
   qty: number
   pnl: number
   pnl_pct: number
@@ -1523,6 +1573,9 @@ export interface PaperHolding {
   prev_close?: number | null
   day_pnl?: number | null
   day_pnl_pct?: number | null
+  // v0.3.87 (用户 m51095): 停牌标记 —— 该票在「最新交易日」没有成交, 价格按停牌前
+  // 最后一根收盘估值, 今日盈亏恒为 0。老逻辑会把它停牌前的涨跌重复算进今天。
+  suspended?: boolean
   // v0.3.34: 持仓扩列字段(全部可选, 后端缺失时前端降级为 --)
   position_pct?: number
   plan_stop_loss?: number | null
@@ -1532,6 +1585,28 @@ export interface PaperHolding {
   plan_source?: string | null
   plan_entry_low?: number | null
   plan_entry_high?: number | null
+  /** v0.3.97 (用户 m03448): 本仓各买入批次, 带成交时刻 —— 持仓明细要看到
+   *  「几时几分买的」。老台账没有 ts 时 time 为空串。 */
+  lots?: PaperLot[]
+  /** v0.3.97: 最早批次的买入日 (与 lots[0].date 同值, 便于直接展示) */
+  open_date?: string | null
+  /** v0.3.97: 最早批次的完整成交时间戳 */
+  open_ts?: string | null
+}
+
+/** v0.3.97: 单个持仓批次 (买入那一笔的日期 + 成交时刻 + 股数)。 */
+export interface PaperLot {
+  /** YYYY-MM-DD (T+1 判定用) */
+  date: string
+  /** 完整 ISO 成交时间戳, 如 2026-12-08T09:41:38.384092+08:00; 老台账为空串 */
+  ts?: string
+  /** HH:MM:SS; 老台账为空串 */
+  time?: string
+  /** v0.3.98 (用户 m04234): 这一批是涨跌停排队成交时的挂单时间戳; 普通成交为空 */
+  queued_at?: string
+  /** v0.3.98: 挂单时刻 HH:MM:SS; 普通成交为空串 */
+  queued_time?: string
+  qty?: number | null
 }
 
 export interface PaperNavItem {
@@ -1542,8 +1617,10 @@ export interface PaperNavItem {
   benchmark_close?: number
 }
 
-/** v0.3.61: 今日已清仓的标的(当天卖光) —— 卖掉后就不在持仓表里了, 单独列出来
- *  才能看到「今天赚了多少 / 这趟总共赚了多少」。仿同花顺手机版。 */
+/** v0.3.61: 今日已卖出的标的(当天卖光或部分卖出) —— 卖掉后就不在持仓表里了,
+ *  单独列出来才能看到「今天赚了多少 / 这趟总共赚了多少」。仿同花顺手机版。
+ *  v0.3.105: 部分卖出的标的也纳入 (已实现盈亏按卖出股数), 否则卡片合计和账户
+ *  级今日盈亏对不上。 */
 export interface PaperClosedToday {
   symbol: string
   name?: string | null
@@ -1554,6 +1631,19 @@ export interface PaperClosedToday {
   open_date: string
   /** 清仓日(=今天) */
   close_date: string
+  /** v0.3.97 (用户 m03448): 最早那批买入的完整成交时间戳(老台账为空串) */
+  open_ts?: string
+  /** v0.3.97: 最后一笔卖出的完整成交时间戳(老台账为空串) */
+  close_ts?: string
+  /** v0.3.97: 上面两个时间戳的 HH:MM:SS 形式 */
+  open_time?: string
+  close_time?: string
+  /** v0.3.98 (用户 m04234): 排队成交时的挂单时间戳 (普通成交为空串) */
+  open_queued_ts?: string
+  close_queued_ts?: string
+  /** v0.3.98: 挂单时刻 HH:MM:SS */
+  open_queued_time?: string
+  close_queued_time?: string
   /** 卖出部分的买入成本均价(含买入费) */
   avg_cost: number
   /** 今日卖出均价(扣卖出费) */
@@ -1565,6 +1655,11 @@ export interface PaperClosedToday {
   day_pnl: number
   day_pnl_pct: number
   prev_close?: number | null
+  /** v0.3.105 (用户 m12552): 今日有卖出、但仍有剩余持仓 (已实现部分进本列表,
+   *  剩余持仓的浮动盈亏在持仓表)。false 表示当天已卖光。 */
+  still_held?: boolean
+  /** v0.3.105: 剩余持仓股数 (卖光为 0) */
+  remaining_qty?: number
   hold_days?: number
   /** 触发卖出的原因(来自 order detail 的 trigger/reason) */
   reasons?: string[]
@@ -1614,6 +1709,8 @@ export interface PaperOrder {
   detail?: PaperOrderDetail | null
   /** v0.3.63: pending 单「今天到底能不能成交」的实时判读 (只读, 不撮合) */
   today?: PaperOrderToday | null
+  /** v0.3.98 (用户 m04234): 涨跌停排队单的挂单时刻与成交时刻; 普通单为 null */
+  queue?: PaperQueue | null
 }
 
 /** v0.3.63: 涨跌停排队的单子, reason 里留的是被拒那天的旧文案; 这里给今天的实测判定。 */
@@ -1659,6 +1756,7 @@ export interface PaperAutoRule {
 
 export interface PaperFill {
   seq: number
+  /** ISO 成交时间戳(精确到微秒, 带 +08:00); 老台账可能为空 */
   ts: string
   date: string
   order_id: string | null
@@ -1674,6 +1772,12 @@ export interface PaperFill {
   cost_before?: number
   /** v0.3.60: 成交时的依据快照 (随订单透传, 老台账为 null) */
   detail?: PaperOrderDetail | null
+  /** v0.3.98 (用户 m04234): 排队成交标记 —— 这笔的 ts 是收盘结算时刻,
+   *  真正挂单排队的时间在 queued_at。普通即时成交没有这几个字段。 */
+  queued_at?: string
+  board_filled?: boolean
+  board_limit?: number | null
+  queue?: PaperQueue | null
 }
 
 // ===== 模拟盘交易计划 (paper plans) =====
@@ -3158,6 +3262,17 @@ export interface Preferences {
   feishu_webhook_url?: string
   feishu_webhook_secret?: string
   wecom_webhook_url?: string
+  dingtalk_webhook_url?: string
+  dingtalk_webhook_secret?: string
+  telegram_bot_token?: string
+  telegram_chat_id?: string
+  pushplus_token?: string
+  qqbot_endpoint?: string
+  qqbot_token?: string
+  qqbot_target_type?: 'group' | 'private'
+  qqbot_target_id?: string
+  /** 备用数据源链: 主源失败时按此顺序尝试 (fuyao → tencent → sina ...), 最后兜底 TickFlow */
+  data_source_fallbacks?: Partial<Record<'realtime_data_provider' | 'daily_data_provider', string[]>>
   custom_webhook_url?: string
   custom_webhook_secret_set?: boolean
   email_smtp_config?: EmailSmtpConfig
@@ -3633,6 +3748,15 @@ export const api = {
       '/api/settings/preferences/data-providers',
       { method: 'PUT', body: JSON.stringify(cfg) },
     ),
+  /** 备用数据源链 (主源失败时自动切换顺序); chains 返回含主源与 TickFlow 兜底的完整链 */
+  updateDataSourceFallbacks: (fallbacks: NonNullable<Preferences['data_source_fallbacks']>) =>
+    request<{ fallbacks: NonNullable<Preferences['data_source_fallbacks']>; chains: Record<string, string[]> }>(
+      '/api/settings/preferences/data-source-fallbacks',
+      { method: 'PUT', body: JSON.stringify({ fallbacks }) },
+    ),
+  /** 推送配置直达链接 (微信 PushPlus / Telegram / QQ OneBot 等), 供前端显示与二维码 */
+  pushSetupLinks: () =>
+    request<Record<string, string>>('/api/settings/push-setup/links'),
   updateDataSourceJobTimeouts: (dataSourceJobTimeoutS: number, dataSourceLongJobTimeoutS: number) =>
     request<Pick<Preferences, 'data_source_job_timeout_s' | 'data_source_long_job_timeout_s'>>(
       '/api/settings/preferences/data-source-job-timeouts',
@@ -3867,7 +3991,27 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ ...config, ...(password !== undefined ? { password } : {}) }),
     }),
-  sendTestWebhook: (channel: 'feishu' | 'wecom' | 'custom' | 'email') =>
+  updateDingtalkWebhook: (url: string, secret?: string) =>
+    request<{ dingtalk_webhook_url: string; dingtalk_webhook_secret: string }>('/api/settings/preferences/dingtalk-webhook', {
+      method: 'PUT',
+      body: JSON.stringify({ url, ...(secret !== undefined ? { secret } : {}) }),
+    }),
+  updateTelegram: (botToken: string, chatId: string) =>
+    request<{ telegram_bot_token: string; telegram_chat_id: string }>('/api/settings/preferences/telegram', {
+      method: 'PUT',
+      body: JSON.stringify({ bot_token: botToken, chat_id: chatId }),
+    }),
+  updatePushplus: (token: string) =>
+    request<{ pushplus_token: string }>('/api/settings/preferences/pushplus', {
+      method: 'PUT',
+      body: JSON.stringify({ token }),
+    }),
+  updateQqbot: (config: { endpoint: string; token?: string; target_type: 'group' | 'private'; target_id: string }) =>
+    request<{ qqbot_endpoint: string; qqbot_target_type: 'group' | 'private'; qqbot_target_id: string }>('/api/settings/preferences/qqbot', {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    }),
+  sendTestWebhook: (channel: 'feishu' | 'wecom' | 'custom' | 'email' | 'dingtalk' | 'telegram' | 'pushplus' | 'qqbot') =>
     request<{ ok: boolean; detail: string }>('/api/settings/preferences/webhook-test', {
       method: 'POST',
       body: JSON.stringify({ channel }),

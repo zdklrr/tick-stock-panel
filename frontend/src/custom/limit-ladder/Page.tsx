@@ -583,6 +583,10 @@ function MonitorMenu({ stock, direction, sealMode, monitorRule, anchorRect, hasD
                 { key: 'wecom', label: '企微' },
                 { key: 'custom', label: '第三方' },
                 { key: 'email', label: '邮件' },
+                { key: 'dingtalk', label: '钉钉' },
+                { key: 'telegram', label: 'Telegram' },
+                { key: 'pushplus', label: '微信' },
+                { key: 'qqbot', label: 'QQ' },
               ] as const).map(ch => {
                 const on = pushChannels.includes(ch.key)
                 return (

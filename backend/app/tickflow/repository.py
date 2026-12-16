@@ -2282,10 +2282,15 @@ class KlineRepository:
     def replace_daily_rows(
         self, asset_type: str, day: date, incoming: pl.DataFrame, *,
         symbols: list[str] | None, backup_dir: Path, remove_symbols: list[str] | None = None,
+        symbol_codes: list[str] | None = None,
     ) -> None:
         """修正一个日期的指定股票; symbols=None 仅用于无法读取的整日分区。
 
         备份与写入在同一仓库写锁内, 失败保留备份。其他日期不参与改写。
+
+        `symbol_codes` (v0.3.93): 一并替换的**裸代码**清单。历史上同一只标的
+        可能以 `510300` / `510300.SH` 两种写法并存, 只按 `symbols` 精确过滤会
+        留下另一写法的旧行。给了它, 就把这些代码的所有写法都当作本次接管范围。
         """
         import shutil
 
@@ -2311,7 +2316,11 @@ class KlineRepository:
         base = pl.DataFrame()
         if symbols is not None and paths:
             base = pl.concat([pl.read_parquet(p) for p in paths], how="diagonal_relaxed")
-            base = base.filter(~pl.col("symbol").is_in(symbols))
+            if symbol_codes:
+                base = base.filter(
+                    ~pl.col("symbol").cast(pl.String).str.split(".").list.first().is_in(symbol_codes))
+            else:
+                base = base.filter(~pl.col("symbol").is_in(symbols))
         merged = pl.concat([base, incoming], how="diagonal_relaxed").unique(
             subset=["symbol", "date"], keep="last",
         ).sort(["symbol", "date"])
@@ -2461,7 +2470,13 @@ class KlineRepository:
                         if paths else pl.DataFrame())
             keep = existing.filter(~pl.col("symbol").is_in(symbols)) if not existing.is_empty() else existing
             incoming = frame.filter(pl.col("date") == day) if not frame.is_empty() else frame
-            merged = pl.concat([keep, incoming], how="diagonal_relaxed").sort(["symbol", "date"])
+            # unique 兜底 (v0.3.96): keep 按 symbol 精确匹配剔除旧行, 若历史遗留
+            # 了别的写法 (裸码 600765 与后缀 600765.SH, v0.3.93 之前的符号归一
+            # 缺陷) 就会漏剔除, 与 incoming 叠成同一 (symbol, date) 两行, 下游
+            # MarketDataMatrix 直接 ValueError: requires unique date/symbol rows。
+            merged = pl.concat([keep, incoming], how="diagonal_relaxed").unique(
+                subset=["symbol", "date"], keep="last"
+            ).sort(["symbol", "date"])
             if merged.equals(existing) and len(paths) <= 1:
                 continue
             with self._write_lock:
@@ -2576,12 +2591,22 @@ class KlineRepository:
 
         直接 write_parquet(out) 在进程被 kill (dev.sh 清端口用 kill -9)
         或断电时会留下半截文件, 之后 scan_parquet glob 整条链路报错。
-        临时文件后缀 .tmp 不匹配 *.parquet glob, 不会被扫描误读。
+        临时文件后缀是 .tmp, 不匹配 *.parquet glob, 不会被扫描误读。
         Windows 下目标正被并发读取时由 replace_with_retry 短退避穿过。
+
+        临时文件名带 uuid (v0.3.85): 固定名 `.tmp` 在并发写入同一目标时,
+        先完成的一方 replace 之后另一方会 FileNotFoundError。
         """
-        tmp = out.with_name(out.name + ".tmp")
-        df.write_parquet(tmp)
-        replace_with_retry(tmp, out)
+        tmp = out.with_name(f".{out.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            df.write_parquet(tmp)
+            replace_with_retry(tmp, out)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def _write_daily_partition(self, df: pl.DataFrame, table: str) -> None:
         """按 date 分区写入 parquet，每个日期一个文件，支持 merge-upsert。"""
@@ -2600,9 +2625,22 @@ class KlineRepository:
         for date_df in df.partition_by("date"):
             dt = date_df["date"][0]
             ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
-            out = base / f"date={ds}" / "part.parquet"
+            day_dir = base / f"date={ds}"
+            out = day_dir / "part.parquet"
             out.parent.mkdir(parents=True, exist_ok=True)
-            self._optimistic_upsert_partition(out, date_df, publication)
+            # 同一日期目录可能遗留流式直提的 part-stream-*.parquet (kline_sync
+            # 的 _persist_daily_chunks 在分区原本不存在时会直接落分片)。这些
+            # 分片与 part.parquet 是同一逻辑分区的两份文件, 只 upsert
+            # part.parquet 会让同一 (symbol, date) 在磁盘上出现两次, 回测矩阵
+            # 直接 ValueError: MarketDataMatrix requires unique date/symbol rows。
+            # v0.3.96 (用户 m02874): 写 part.parquet 时把同目录分片一起并入并清理。
+            siblings = [
+                p for p in sorted(day_dir.glob("*.parquet"))
+                if p.name != out.name
+            ]
+            self._optimistic_upsert_partition(
+                out, date_df, publication, siblings=siblings,
+            )
 
     @staticmethod
     def _partition_fingerprint(path: Path) -> tuple[int, int] | None:
@@ -2620,6 +2658,7 @@ class KlineRepository:
         publication: EnrichedPublication | None,
         *,
         retries: int = 3,
+        siblings: list[Path] | None = None,
     ) -> None:
         """单分区 merge-upsert: polars 读/合并/排序在 _write_lock 外, 锁内只做
         指纹校验 + 原子替换 + commit。
@@ -2628,27 +2667,63 @@ class KlineRepository:
         _write_lock 内悬死, 全局写锁被永久持有, 所有写路径排队冻结。乐观模式
         把读/算移出锁外; 锁内用指纹确认基底未被其他写入者改动, 失配则重试,
         重试耗尽退回锁内直读直写 (正确性优先, 牺牲隔离性)。
+
+        `siblings` (v0.3.96): 同一日期目录里的其它 parquet (流式直提残留的
+        `part-stream-*.parquet`)。它们与 `out` 是同一逻辑分区, 必须一起并入
+        合并基底并在提交后删除, 否则同一 (symbol, date) 会重复出现两次。
         """
-        def _merge(existing: pl.DataFrame) -> pl.DataFrame:
-            if existing.is_empty():
+        extra = [p for p in (siblings or ()) if p != out]
+
+        def _read() -> tuple[pl.DataFrame, pl.DataFrame | None]:
+            existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
+            if not extra:
+                return existing, None
+            merged_extra = pl.concat(
+                [pl.read_parquet(p) for p in extra if p.exists()],
+                how="diagonal_relaxed",
+            ) if any(p.exists() for p in extra) else None
+            return existing, merged_extra
+
+        def _merge(existing: pl.DataFrame, merged_extra: pl.DataFrame | None) -> pl.DataFrame:
+            # 顺序即优先级 (unique keep="last"): 残留分片 < part.parquet < 本次写入。
+            # 分片是当时更早的写盘 (可能是盘中快照), 不能让它们覆盖 part.parquet 的定版。
+            frames = [
+                f for f in (merged_extra, existing, incoming)
+                if f is not None and not f.is_empty()
+            ]
+            if not frames:
                 return incoming.sort(["symbol", "date"])
-            return pl.concat([existing, incoming], how="diagonal_relaxed").unique(
+            return pl.concat(frames, how="diagonal_relaxed").unique(
                 subset=["symbol", "date"], keep="last"
             ).sort(["symbol", "date"])
 
+        def _fingerprints() -> dict[Path, tuple[int, int] | None]:
+            return {p: self._partition_fingerprint(p) for p in [out, *extra]}
+
         for _ in range(retries):
-            existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
-            base_fp = self._partition_fingerprint(out)
-            merged = _merge(existing)
+            existing, merged_extra = _read()
+            base_fp = _fingerprints()
+            merged = _merge(existing, merged_extra)
             with self._write_lock:
-                if self._partition_fingerprint(out) != base_fp:
+                if _fingerprints() != base_fp:
                     continue  # 基底被并发写入者改过, 出锁重读重算
                 self._write_partition_locked(out, merged, existing, publication)
+                self._cleanup_siblings(extra)
             return
         # 乐观重试耗尽 (罕见: 高频并发写同一分区): 退回锁内全量模式保证正确性
         with self._write_lock:
-            existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
-            self._write_partition_locked(out, _merge(existing), existing, publication)
+            existing, merged_extra = _read()
+            self._write_partition_locked(out, _merge(existing, merged_extra), existing, publication)
+            self._cleanup_siblings(extra)
+
+    @staticmethod
+    def _cleanup_siblings(extra: list[Path]) -> None:
+        """删除已并入 part.parquet 的同目录分片; 失败只记录, 不阻断写入。"""
+        for path in extra:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("清理日K分片失败 %s: %s", path, exc)
 
     def _write_partition_locked(
         self,
@@ -2692,7 +2767,10 @@ class KlineRepository:
         ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
         out = base / f"date={ds}" / "part.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
-        self._optimistic_upsert_partition(out, df, None)
+        self._optimistic_upsert_partition(
+            out, df, None,
+            siblings=[p for p in sorted(out.parent.glob("*.parquet")) if p != out],
+        )
 
     def _with_instrument_metadata(self, asset_type: str, df: pl.DataFrame) -> pl.DataFrame:
         """补齐实时内存缓存所需的维表字段；这些字段不会写入 enriched 分区。"""
@@ -2749,7 +2827,10 @@ class KlineRepository:
             if asset_type in {"stock", "etf"}
             else None
         )
-        self._optimistic_upsert_partition(out, df_storage, publication)
+        self._optimistic_upsert_partition(
+            out, df_storage, publication,
+            siblings=[p for p in sorted(out.parent.glob("*.parquet")) if p != out],
+        )
 
         if asset_type == "stock":
             self._enriched_cache = merged_cache

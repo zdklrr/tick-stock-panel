@@ -5,10 +5,12 @@ entry: app.plugins.tencent.provider:TencentProvider
 check: app.plugins.tencent.provider:availability
 datasets:
   - realtime
+  - daily
   - depth5
-description: "免费、无需 Key 的腾讯行情源(qt.gtimg.cn 批量快照), 覆盖沪深京股票 + ETF + 指数; 五档盘口与实时快照同一次请求返回。"
+description: "免费、无需 Key 的腾讯行情源(qt.gtimg.cn 批量快照), 覆盖沪深京股票 + ETF + 指数; 五档盘口与实时快照同一次请求返回; 日K为免费腾讯 newfqkline, 可作为备用源。"
 usage_notes:
   - "免费、无需申请 Key, 开箱即用; 不消耗积分。"
+  - "日K(daily)使用免费腾讯 newfqkline 接口, 作为备用源: 主数据源失败时可自动接管; 逐只取数 8 路并发, 失败软返回空帧。"
   - "批量快照单次建议 50~100 只(实测 100 只约 0.04s), 插件内部按 80 只/批 + 50ms 批间隔限速。"
   - "全市场标的池来自本地维表(个股 + ETF)与自选, 维表缺失时仅剩自选, 宁缺毋假。"
   - "返回行数可能少于请求数(停牌/退市/代码不存在时服务端不返回该行), 缺失标的直接跳过, 不重试。"

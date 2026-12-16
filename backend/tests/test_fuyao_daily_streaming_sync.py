@@ -41,6 +41,10 @@ def repo(tmp_path):
 
 def _route_fuyao(monkeypatch, provider):
     monkeypatch.setattr(kline_sync.preferences, "get_daily_data_provider", lambda: "fuyao")
+    monkeypatch.setattr(
+        kline_sync.preferences, "resolve_provider_chain",
+        lambda field: ["fuyao"] if field == "daily_data_provider" else ["tickflow"],
+    )
     from app.data_providers import custom
     monkeypatch.setattr(
         custom,
@@ -158,19 +162,28 @@ def test_sync_merges_partition_holding_a_realtime_snapshot_with_quote_ts(monkeyp
     assert stored["close"].to_list() == [10.5, 10.8]
 
 
-def test_sync_discards_staging_when_streaming_fails(monkeypatch, repo):
+def test_sync_keeps_partial_batch_and_reports_stream_failure(monkeypatch, repo):
     provider = _StreamingProvider(
         [_daily("000001.SZ", date(2020, 1, 2))], error=RuntimeError("network lost")
     )
+    provider._last_failed_symbols = ["000001.SZ"]
     _route_fuyao(monkeypatch, provider)
+    failed_out: list[str] = []
+    zero_row_out: list[str] = []
 
-    with pytest.raises(RuntimeError, match="network lost"):
-        kline_sync.sync_and_persist_daily_batch(
-            ["000001.SZ"], repo, object(),
-            start_date=datetime(2020, 1, 1), end_date=datetime(2020, 1, 2),
-        )
+    written = kline_sync.sync_and_persist_daily_batch(
+        ["000001.SZ"], repo, object(),
+        start_date=datetime(2020, 1, 1), end_date=datetime(2020, 1, 2),
+        failed_out=failed_out, zero_row_out=zero_row_out,
+    )
 
-    assert not list((repo.store.data_dir / "kline_daily").glob("date=*"))
+    assert written == 1
+    parts = sorted((repo.store.data_dir / "kline_daily" / "date=2020-01-02").glob("*.parquet"))
+    assert parts
+    stored = pl.concat([pl.read_parquet(part) for part in parts])
+    assert "000001.SZ" in stored["symbol"].to_list()
+    assert failed_out == ["000001.SZ"]
+    assert zero_row_out == []
     assert not (repo.store.data_dir / ".daily_sync_staging").exists()
 
 

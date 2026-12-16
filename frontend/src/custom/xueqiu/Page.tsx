@@ -18,6 +18,7 @@ import { EmptyState } from '@/components/EmptyState'
 import { ErrorState } from '@/components/ErrorState'
 import { toast } from '@/components/Toast'
 import { cn } from '@/lib/cn'
+import { priceColorClass } from '@/lib/format'
 import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import {
@@ -44,6 +45,15 @@ const STATUS_LABEL: Record<string, string> = {
   ok: '正常',
   error: '出错',
   skipped: '已跳过',
+}
+
+/** 间隔秒数 → 人话。v0.3.83: 间隔能设到 10 秒, 一律按「分钟」显示会变成「0 分钟」 */
+function formatInterval(seconds: number | null | undefined): string {
+  const n = Number(seconds ?? 0)
+  if (!Number.isFinite(n) || n <= 0) return '—'
+  if (n < 60) return `${Math.round(n)} 秒`
+  if (n % 60 === 0) return `${Math.round(n / 60)} 分钟`
+  return `${(n / 60).toFixed(1)} 分钟`
 }
 
 function statusClass(status: string | null | undefined): string {
@@ -267,12 +277,23 @@ function OrderTable({
   const sellAmount = orders
     .filter((o) => o.side === 'sell')
     .reduce((s, o) => s + (o.amount ?? (o.price != null ? o.qty * o.price : 0)), 0)
+  // v0.3.107 (用户 m12573): 已成交卖单的已实现盈亏合计 (FIFO, 含买卖费用)。
+  const realizedRows = orders.filter(
+    (o) => o.side === 'sell' && o.status === 'filled' && o.realized_pnl != null,
+  )
+  const realizedSum = realizedRows.reduce((s, o) => s + (o.realized_pnl ?? 0), 0)
   return (
     <div className="overflow-x-auto">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2 pb-1 text-[10px] text-muted">
         <span>当天共 {orders.length} 笔</span>
         <span className="text-danger">买 {buyCount} 笔 · {money(buyAmount)}</span>
         <span className="text-bear">卖 {sellCount} 笔 · {money(sellAmount)}</span>
+        {realizedRows.length > 0 && (
+          <span className={priceColorClass(realizedSum)}>
+            已实现盈亏 {realizedSum > 0 ? '+' : ''}{money(realizedSum)}
+            <span className="ml-1 text-muted">({realizedRows.length} 笔已成交卖出)</span>
+          </span>
+        )}
       </div>
       <table className="w-full text-[11px]">
         <thead className="bg-elevated/60 text-muted">
@@ -285,6 +306,7 @@ function OrderTable({
             <th className="px-2 py-1 text-right font-normal">组合动作</th>
             <th className="px-2 py-1 text-right font-normal">价格</th>
             <th className="px-2 py-1 text-right font-normal">金额</th>
+            <th className="px-2 py-1 text-right font-normal" title="已成交卖单相对买入成本(含买卖费用)的已实现盈亏">盈亏</th>
             <th className="px-2 py-1 text-right font-normal">目标权重</th>
             <th className="px-2 py-1 text-left font-normal">结果</th>
           </tr>
@@ -347,6 +369,24 @@ function OrderTable({
               <td className="px-2 py-1 text-right font-mono">
                 {o.amount != null ? money(o.amount) : o.price != null ? money(o.qty * o.price) : '—'}
               </td>
+              {/* v0.3.107 (用户 m12573): 每笔已成交卖单的已实现盈亏 (含费, FIFO) */}
+              <td className="px-2 py-1 text-right font-mono">
+                {o.realized_pnl != null ? (
+                  <span
+                    className={priceColorClass(o.realized_pnl)}
+                    title={`已实现盈亏 ${o.realized_pnl > 0 ? '+' : ''}${o.realized_pnl.toFixed(2)}${o.pnl_pct != null ? ` (${o.pnl_pct > 0 ? '+' : ''}${o.pnl_pct.toFixed(2)}%)` : ''}${o.pnl_cost != null ? ` · 成本 ${o.pnl_cost.toFixed(2)}` : ''}`}
+                  >
+                    {o.realized_pnl > 0 ? '+' : ''}{money(o.realized_pnl)}
+                    {o.pnl_pct != null && (
+                      <span className="ml-1 text-[10px]">
+                        {o.pnl_pct > 0 ? '+' : ''}{o.pnl_pct.toFixed(2)}%
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <span className="text-muted" title={o.side === 'buy' ? '买入建仓没有已实现盈亏' : '未成交或暂无成本记录'}>—</span>
+                )}
+              </td>
               <td className="px-2 py-1 text-right font-mono">{o.weight != null ? `${o.weight.toFixed(2)}%` : '—'}</td>
               <td className="px-2 py-1">
                 {(() => {
@@ -408,6 +448,28 @@ export function Xueqiu() {
   useEffect(() => {
     if (cfg) setIntervalDraft(String(cfg.interval_seconds))
   }, [cfg?.interval_seconds])
+
+  // v0.3.83 (用户 m46478 / m46516): 间隔下限从 60 秒降到 10 秒, 以后端给的同一条
+  // 常量渲染, 不在前端另写死数字 —— 否则改了后端这一处会静静地对不上。
+  const cadence = statusQ.data?.cadence ?? null
+  const minInterval = cadence?.min_seconds ?? 10
+  /** 实际节奏与配置不一致时说清楚为什么 (v0.3.83) */
+  const cadenceLabel = useMemo(() => {
+    if (!cadence) return null
+    const parts: string[] = []
+    if (cadence.fail_streak > 0) {
+      parts.push(
+        `已连续 ${cadence.fail_streak} 轮出错, 自动退避到每 ${formatInterval(cadence.effective_seconds)} 一次（恢复后自动回到 ${formatInterval(cadence.configured_seconds)}）`,
+      )
+    }
+    if (cadence.last_tick_elapsed != null) {
+      parts.push(`上一轮耗时 ${cadence.last_tick_elapsed} 秒`)
+    }
+    if (cadence.next_in_seconds != null && cadence.next_in_seconds > 0) {
+      parts.push(`约 ${Math.ceil(cadence.next_in_seconds)} 秒后跑下一轮`)
+    }
+    return parts.length ? parts.join(' · ') : null
+  }, [cadence])
 
   const patchCfg = useMutation({
     mutationFn: (p: Partial<XueqiuConfig>) => xueqiuApi.config(p),
@@ -503,10 +565,14 @@ export function Xueqiu() {
                 <div className="text-[11px] leading-relaxed text-warning">
                   <b>跟单已开启并会真实下单到模拟盘。</b>
                   每{' '}
-                  <span className="font-mono">
-                    {Math.round((cfg?.interval_seconds ?? 600) / 60)} 分钟
-                  </span>{' '}
+                  <span className="font-mono">{formatInterval(cfg?.interval_seconds ?? 600)}</span>{' '}
                   检查一次雪球组合（仅交易时段）, 有新调仓就按目标权重调整模拟盘持仓。
+                  {cadenceLabel && (
+                    <>
+                      <br />
+                      <span className="text-warning/80">{cadenceLabel}</span>
+                    </>
+                  )}
                   想先看效果就把下面的「演练模式」打开。
                 </div>
               </div>
@@ -577,23 +643,27 @@ export function Xueqiu() {
                 <div className="min-w-0">
                   <div className="text-sm text-foreground">检查间隔（秒）</div>
                   <div className="mt-0.5 text-[10px] leading-relaxed text-muted">
-                    最短 60 秒, 最长 86400 秒；太短会被雪球风控拦。默认 600（10 分钟）
+                    最短 {minInterval} 秒, 最长 86400 秒。默认 600（10 分钟）
+                    <br />
+                    想更贴近组合调仓那一刻的实时价, 就调小一点（10~30 秒）；间隔越小, 两台机器各自成交的价差越小
                     <br />
                     只在交易日的 9:30-11:30 / 13:00-15:00 才真正请求雪球；收盘后、周末、节假日一律不请求
+                    <br />
+                    连续出错会自动把间隔翻倍退避（最多 300 秒）, 恢复正常后自动回到你设的值
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <input
                     type="number"
-                    min={60}
+                    min={minInterval}
                     max={86400}
                     value={intervalDraft}
                     onChange={(e) => setIntervalDraft(e.target.value)}
                     onBlur={() => {
                       const n = Number(intervalDraft)
-                      if (!Number.isFinite(n) || n < 60) {
+                      if (!Number.isFinite(n) || n < minInterval) {
                         setIntervalDraft(String(cfg?.interval_seconds ?? 600))
-                        toast('间隔不能小于 60 秒', 'error')
+                        toast(`间隔不能小于 ${minInterval} 秒`, 'error')
                         return
                       }
                       if (n !== cfg?.interval_seconds) patchCfg.mutate({ interval_seconds: Math.round(n) })
@@ -708,7 +778,7 @@ export function Xueqiu() {
         <Modal
           onClose={() => setAddOpen(false)}
           ariaLabel="添加雪球跟随目标"
-          panelClassName="w-[680px] max-w-[94vw] rounded-modal border border-border bg-surface p-4"
+          panelClassName="flex max-h-[88dvh] w-[680px] max-w-[94vw] flex-col overflow-hidden rounded-modal border border-border bg-surface p-4"
         >
           <AddTargetDialog
             accounts={accounts.map(a => ({ id: a.id, name: a.name || a.id }))}
@@ -1197,15 +1267,17 @@ function AddTargetDialog({
   const canCreate = !!picked && !!account && !createMut.isPending
 
   return (
-    <div>
-      <div className="flex items-start justify-between">
+    // v0.3.106 (用户 m12445): 组合多/持仓多时弹窗会超过手机视口, 原先是整块不可滚、底部「保存跟随」被挤出屏幕。
+    // 改成 flex 列: 头部固定, 中间内容区自己滚, 底部按钮永远可见可点。
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex shrink-0 items-start justify-between">
         <h3 className="text-sm font-medium text-foreground">添加雪球跟随目标</h3>
         <button type="button" onClick={onClose} aria-label="关闭" className="text-muted hover:text-foreground">
           <X className="h-4 w-4" />
         </button>
       </div>
 
-      <div className="mt-3 space-y-3">
+      <div className="mt-3 min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
         <div>
           <label className="text-[11px] text-secondary" htmlFor="xq-user">
             1. 雪球用户名（要跟随的人）
@@ -1398,7 +1470,7 @@ function AddTargetDialog({
         </label>
       </div>
 
-      <div className="mt-4 flex justify-end gap-2">
+      <div className="mt-3 flex shrink-0 justify-end gap-2 border-t border-border/60 pt-3">
         <button
           type="button"
           onClick={onClose}

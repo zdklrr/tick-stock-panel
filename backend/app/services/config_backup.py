@@ -46,6 +46,11 @@ SENSITIVE_PREFERENCE_KEYS = (
     "custom_webhook_url",
     "wecom_bot_id",
     "wecom_bot_secret",
+    "dingtalk_webhook_url",
+    "dingtalk_webhook_secret",
+    "telegram_bot_token",
+    "pushplus_token",
+    "qqbot_token",
 )
 # 监控规则内 legacy 的 per-rule webhook 字段 (URL 含 token)。
 SENSITIVE_RULE_FIELDS = ("webhook_url",)

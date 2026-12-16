@@ -64,12 +64,17 @@ TREND_EXPOSURE: dict[str, float] = {
 #: 均线周期 (短期 / 长期)
 MA_SHORT = 20
 MA_LONG = 60
-#: 默认标的与本地可接受的替代代码 (先 ETF 后指数: 用户数据目录里往往只有指数)
+#: 默认标的与本地可接受的替代代码 (先 ETF 后指数: 用户数据目录里往往只有指数)。
 DEFAULT_SYMBOL = "510300"
+#: 10-15 (v0.3.104): 带交易所后缀的写法排前面 —— v0.3.93 起全库统一写带后缀
+#: (`510300.SH` / `000300.SH`), 但历史残留的裸码行 (`510300` 只写到某个旧日期)
+#: 仍会满足 MIN_BARS; 原来「按顺序取第一个够根数的」会命中那截**更旧**的裸码,
+#: 于是大盘择时/模拟盘仓位系数长期停在旧日期 (NAS 上落后 6 个交易日)。
+#: 现在 `_load_closes` 在同时候选够根数时取 **as_of 最新** 的那一份, 顺序只作平局裁决。
 SYMBOL_CANDIDATES: tuple[tuple[str, str, str], ...] = (
     # (存储表, 代码, 展示用代码)
-    ("kline_etf_daily", "510300", "510300"),
     ("kline_etf_daily", "510300.SH", "510300"),
+    ("kline_etf_daily", "510300", "510300"),
     ("kline_index_daily", "000300.SH", "000300.SH"),
     ("kline_index_daily", "000300", "000300.SH"),
 )
@@ -350,8 +355,14 @@ def _scan_closes(table: str, code: str, data_dir: Path, days: int) -> tuple[list
 def _load_closes(data_dir, symbol: str) -> tuple[list[float], str | None, str]:
     """按 SYMBOL_CANDIDATES 顺序尝试, 返回 (closes, as_of, 实际代码)。
 
-    优先返回第一个达到 MIN_BARS 的候选; 都不够时返回**根数最多的那个**,
+    优先返回达到 MIN_BARS 且 **as_of 最新** 的那个候选; 都不够时返回**根数最多的那个**,
     让调用方能把真实的 `bars` 报给前端 (「只有 30 根, 不够算 MA60」比「0 根」有用)。
+
+    v0.3.104 (用户 m11196): 原来「第一个够根数就返回」会被**历史裸码残留**骗到 ——
+    NAS 的 `kline_etf_daily` 里裸码 `510300` 停在 2026-12-07 但有 344 根 (>60),
+    而 `510300.SH` 有 486 根、最新到 2026-12-15。于是 trend_timing 一直拿 12-07
+    的收盘算 MA20/MA60, 择时「落后 6 天」并压着模拟盘的仓位系数。现在改为
+    在够根数的候选里取 as_of 最新的一份 (同一天再过则按 SYMBOL_CANDIDATES 顺序)。
     """
     candidates = list(SYMBOL_CANDIDATES)
     if symbol and symbol not in {c for _, c, _ in candidates}:
@@ -362,12 +373,20 @@ def _load_closes(data_dir, symbol: str) -> tuple[list[float], str | None, str]:
             *candidates,
         ]
     best: tuple[list[float], str | None, str] = ([], None, symbol or DEFAULT_SYMBOL)
+    freshest: tuple[list[float], str | None, str] | None = None
+    freshest_as_of = ""
     for table, code, shown in candidates:
         closes, as_of = _scan_closes(table, code, data_dir, LOAD_DAYS)
         if len(closes) >= MIN_BARS:
-            return closes, as_of, shown
+            stamp = str(as_of or "")
+            if freshest is None or stamp > freshest_as_of:
+                freshest = (closes, as_of, shown)
+                freshest_as_of = stamp
+            continue
         if len(closes) > len(best[0]):
             best = (closes, as_of, shown)
+    if freshest is not None:
+        return freshest
     return best
 
 

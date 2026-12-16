@@ -18,7 +18,7 @@ ASSET_LABELS = {"stock": "股票", "etf": "ETF", "index": "指数"}
 KIND_LABELS = {
     "missing": "日期缺失", "snapshot": "盘中快照未定版", "corrupt": "文件损坏或为空",
     "invalid": "日K数值异常", "unconfirmed": "缺失日期待核实",
-    "recompute": "依赖指标待重算",
+    "recompute": "依赖指标待重算", "sparse": "标的覆盖不全",
 }
 
 
@@ -127,7 +127,7 @@ def _make_report(root: Path, lookback_days: int, assets: list[str], end: date, i
 
 
 def run_repair(repo, capset, report_id: str, on_progress: Callable | None = None) -> dict:
-    from app.services.repair_daily import repair_integrity_issues
+    from app.services.repair_daily import backfill_sparse_partitions, repair_integrity_issues
 
     root = Path(repo.store.data_dir)
     previous = latest_report(root)
@@ -149,6 +149,7 @@ def run_repair(repo, capset, report_id: str, on_progress: Callable | None = None
         return run_check(root, lookback_days=days, asset_types=assets, end_date=end)
     backup_id = uuid.uuid4().hex
     failure: BaseException | None = None
+    sparse_stats: dict = {}
     try:
         repair_integrity_issues(
             repo, capset, issues, backup_dir=root / "integrity_backups" / backup_id,
@@ -157,9 +158,19 @@ def run_repair(repo, capset, report_id: str, on_progress: Callable | None = None
     except BaseException as exc:  # noqa: BLE001 — 取消也保留可重试状态, 保存报告后原样抛出
         failure = exc
 
+    # 稀疏分区是「标的覆盖不全」, 要按全量口径整体回拉, 与逐日精准替换互不依赖。
+    # 单独 try, 避免其中一处失败连带放弃另一处的修复。
+    try:
+        sparse_stats = backfill_sparse_partitions(repo, capset, issues, on_progress=on_progress)
+    except BaseException as exc:  # noqa: BLE001 — 同上, 失败信息并入报告后原样抛出
+        if failure is None:
+            failure = exc
+
     report = run_check(root, lookback_days=days, asset_types=assets, end_date=end)
     if (root / "integrity_backups" / backup_id).exists():
         report["backup_dir"] = f"integrity_backups/{backup_id}"
+    if sparse_stats.get("sparse_days"):
+        report["sparse_backfill"] = sparse_stats
     if failure is not None:
         report["repair_error"] = str(failure)
     elif report["repairable_count"]:

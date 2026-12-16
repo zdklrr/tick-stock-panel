@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -40,6 +41,17 @@ _BASE = "https://xueqiu.com"
 _HOME = f"{_BASE}/"
 _TIMEOUT = 20.0
 _CACHE_TTL = 5.0
+#: 相邻两次真实请求之间的最小间隔 (秒)。
+#:
+#: v0.3.83 (用户 m46478 / m46516): 轮询下限从 60 秒降到 10 秒之后, 一轮 tick 里
+#: 要打好几次雪球 (每个目标 cube_detail + cube_rebalance + pending 链)。原来没有
+#: 任何节流, 降到 10 秒就会变成「十几毫秒连发一串」—— 那正是雪球 WAF 最容易
+#: 判成爬虫的形态。把节流放在最底层的 `_get()`: 不管上层怎么循环、开几个目标,
+#: 相邻请求一定隔开 1.2 秒, 这是实测能长期稳定拿到数据的节奏 (见 0.3.66 探测)。
+#: 命中缓存不请求, 自然也不消耗这个间隔。
+_MIN_REQ_GAP = 1.2
+_gap_lock = threading.Lock()
+_last_req_at = 0.0
 
 
 class XueqiuError(RuntimeError):
@@ -96,7 +108,16 @@ class XueqiuClient:
                 self._jar[k] = v.strip()
 
     def _get(self, path: str, *, referer: str = _HOME) -> Any:
+        global _last_req_at
         url = path if path.startswith("http") else f"{_BASE}{path}"
+        # 全局节流 (v0.3.83): 进程内所有请求排队, 相邻两次至少隔 _MIN_REQ_GAP 秒。
+        # 用模块级锁 + 时间戳而不是实例属性, 因为一轮 tick 里服务会新建 client,
+        # 也可能同时有手动「跟一次」的 client —— 节流必须跨实例生效。
+        with _gap_lock:
+            wait = _MIN_REQ_GAP - (time.monotonic() - _last_req_at)
+            if wait > 0:
+                time.sleep(wait)
+            _last_req_at = time.monotonic()
         req = urllib.request.Request(url, headers=self._headers(referer))
         try:
             with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:

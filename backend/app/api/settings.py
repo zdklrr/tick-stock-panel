@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import logging
 import time
+from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import secrets_store
@@ -653,6 +654,7 @@ def get_preferences() -> dict:
         "minute_history_days": _minute_history_days(),
         "depth5_data_provider": preferences.get_depth5_data_provider(),
         "realtime_data_provider": preferences.get_realtime_data_provider(),
+        "data_source_fallbacks": preferences.get_data_source_fallbacks(),
         "financial_data_provider": preferences.get_financial_provider(),
         "data_source_job_timeout_s": preferences.get_data_source_job_timeout_s(),
         "data_source_long_job_timeout_s": preferences.get_data_source_long_job_timeout_s(),
@@ -690,6 +692,15 @@ def get_preferences() -> dict:
         "wecom_bot_id": preferences.get_wecom_bot_id(),
         "wecom_bot_secret": preferences.get_wecom_bot_secret(),
         "wecom_bot_enabled": preferences.get_wecom_bot_enabled(),
+        "dingtalk_webhook_url": preferences.get_dingtalk_webhook_url(),
+        "dingtalk_webhook_secret": preferences.get_dingtalk_webhook_secret(),
+        "telegram_bot_token": preferences.get_telegram_bot_token(),
+        "telegram_chat_id": preferences.get_telegram_chat_id(),
+        "pushplus_token": preferences.get_pushplus_token(),
+        "qqbot_endpoint": preferences.get_qqbot_endpoint(),
+        "qqbot_token": preferences.get_qqbot_token(),
+        "qqbot_target_type": preferences.get_qqbot_target_type(),
+        "qqbot_target_id": preferences.get_qqbot_target_id(),
         "webhook_enabled_default": preferences.get_webhook_enabled_default(),
         "webhook_default_channels": preferences.get_webhook_default_channels(),
         "minute_intraday_refresh": preferences.get_minute_intraday_refresh(),
@@ -986,6 +997,25 @@ def update_data_providers(req: DataProvidersIn, request: Request) -> dict:
         "depth5_data_provider": preferences.get_depth5_data_provider(),
         "realtime_data_provider": preferences.get_realtime_data_provider(),
         "financial_data_provider": preferences.get_financial_provider(),
+    }
+
+
+class DataSourceFallbacksIn(BaseModel):
+    fallbacks: dict[str, list[str]]
+
+
+@router.put("/preferences/data-source-fallbacks")
+def update_data_source_fallbacks(req: DataSourceFallbacksIn) -> dict:
+    """保存各数据集的备用源; 返回规范化结果与当前主备链。"""
+    from app.services import preferences
+
+    fallbacks = preferences.set_data_source_fallbacks(req.fallbacks)
+    return {
+        "fallbacks": fallbacks,
+        "chains": {
+            field: preferences.resolve_provider_chain(field)
+            for field in ("realtime_data_provider", "daily_data_provider")
+        },
     }
 
 
@@ -1647,8 +1677,126 @@ def update_email_smtp(req: EmailSmtpPrefsIn) -> dict:
     }
 
 
+class DingtalkWebhookPrefsIn(BaseModel):
+    url: str
+    secret: str = ""
+
+
+@router.put("/preferences/dingtalk-webhook")
+def update_dingtalk_webhook(req: DingtalkWebhookPrefsIn) -> dict:
+    """钉钉群机器人 Webhook 地址 + 加签密钥。"""
+    from app.services import preferences, webhook_adapter
+
+    url = (req.url or "").strip()
+    if url and not webhook_adapter.is_valid_dingtalk_url(url):
+        raise HTTPException(
+            status_code=400,
+            detail="Webhook 地址非法, 需为钉钉群机器人地址 "
+                   "(https://oapi.dingtalk.com/robot/send?access_token=...)",
+        )
+    saved_url = preferences.set_dingtalk_webhook_url(url)
+    saved_secret = preferences.set_dingtalk_webhook_secret((req.secret or "").strip())
+    return {"dingtalk_webhook_url": saved_url, "dingtalk_webhook_secret": saved_secret}
+
+
+class TelegramPrefsIn(BaseModel):
+    bot_token: str
+    chat_id: str = ""
+
+
+@router.put("/preferences/telegram")
+def update_telegram(req: TelegramPrefsIn) -> dict:
+    """Telegram Bot Token + Chat ID。"""
+    from app.services import preferences, webhook_adapter
+
+    token = (req.bot_token or "").strip()
+    chat_id = (req.chat_id or "").strip()
+    if token and not webhook_adapter.is_valid_telegram_token(token):
+        raise HTTPException(status_code=400, detail="Bot Token 格式非法, 形如 123456789:AAxxxx")
+    if token and not chat_id:
+        raise HTTPException(status_code=400, detail="请同时填写 Chat ID")
+    saved_token = preferences.set_telegram_bot_token(token)
+    saved_chat = preferences.set_telegram_chat_id(chat_id if token else "")
+    return {"telegram_bot_token": saved_token, "telegram_chat_id": saved_chat}
+
+
+class PushplusPrefsIn(BaseModel):
+    token: str
+
+
+@router.put("/preferences/pushplus")
+def update_pushplus(req: PushplusPrefsIn) -> dict:
+    """PushPlus (微信推送) token。"""
+    from app.services import preferences
+
+    saved = preferences.set_pushplus_token((req.token or "").strip())
+    return {"pushplus_token": saved}
+
+
+class QqbotPrefsIn(BaseModel):
+    endpoint: str
+    token: str = ""
+    target_type: Literal["group", "private"] = "group"
+    target_id: str = ""
+
+
+@router.put("/preferences/qqbot")
+def update_qqbot(req: QqbotPrefsIn) -> dict:
+    """QQ OneBot v11 HTTP API: 端点 + 可选 token + 目标 (群/私聊 + 号码)。"""
+    from app.services import preferences, webhook_adapter
+
+    endpoint = (req.endpoint or "").strip().rstrip("/")
+    target_id = (req.target_id or "").strip()
+    if endpoint and not webhook_adapter.is_valid_qqbot_endpoint(endpoint):
+        raise HTTPException(status_code=400, detail="OneBot 端点必须是完整的 HTTP(S) URL")
+    if endpoint and not target_id:
+        raise HTTPException(status_code=400, detail="请填写目标群号或 QQ 号")
+    saved_endpoint = preferences.set_qqbot_endpoint(endpoint)
+    saved_token = preferences.set_qqbot_token((req.token or "").strip())
+    saved_type = preferences.set_qqbot_target_type(req.target_type)
+    saved_target = preferences.set_qqbot_target_id(target_id if endpoint else "")
+    return {
+        "qqbot_endpoint": saved_endpoint,
+        "qqbot_token": saved_token,
+        "qqbot_target_type": saved_type,
+        "qqbot_target_id": saved_target,
+    }
+
+
+_PUSH_SETUP_LINKS = {
+    "pushplus": "https://www.pushplus.plus/",
+    "telegram": "https://t.me/BotFather",
+    "qqbot": "https://napcat-docs.github.io/",
+}
+
+
+@router.get("/push-setup/links")
+def push_setup_links() -> dict:
+    """推送配置直达链接 (供前端展示二维码旁的可点文案)。"""
+    return {"links": dict(_PUSH_SETUP_LINKS)}
+
+
+@router.get("/push-setup/qr")
+def push_setup_qr(channel: str) -> Response:
+    """生成推送配置直达链接二维码 PNG。"""
+    url = _PUSH_SETUP_LINKS.get(str(channel or "").strip().lower())
+    if url is None:
+        raise HTTPException(400, "channel 必须是 pushplus/telegram/qqbot")
+    try:
+        import segno
+    except ImportError as e:  # noqa: BLE001
+        raise HTTPException(503, "二维码依赖 segno 未安装, 请在后端安装 segno>=1.6") from e
+    qr = segno.make(url)
+    buffer = BytesIO()
+    qr.save(buffer, kind="png", scale=6)
+    return Response(content=buffer.getvalue(), media_type="image/png")
+
+
 class WebhookTestIn(BaseModel):
-    channel: Literal["feishu", "wecom", "custom", "email"]
+    channel: Literal[
+        "feishu", "wecom", "custom", "email",
+        "dingtalk", "telegram", "pushplus", "qqbot",
+    ]
 
 
 @router.post("/preferences/webhook-test")
@@ -1694,7 +1842,7 @@ def test_webhook(req: WebhookTestIn) -> dict:
             secret=secrets_store.get_custom_webhook_secret(),
             max_attempts=1,
         )
-    else:  # email
+    elif req.channel == "email":  # email
         from app.services import email_adapter
 
         config = preferences.get_email_smtp_config()
@@ -1703,6 +1851,44 @@ def test_webhook(req: WebhookTestIn) -> dict:
         ok = email_adapter.send_email(
             config,
             secrets_store.get_email_smtp_password(),
+            title,
+            body,
+            max_attempts=1,
+        )
+    elif req.channel == "dingtalk":
+        url = preferences.get_dingtalk_webhook_url()
+        if not url:
+            return {"ok": False, "detail": "尚未配置钉钉 Webhook，请先保存"}
+        if not webhook_adapter.is_valid_dingtalk_url(url):
+            return {"ok": False, "detail": "已保存的钉钉 Webhook 地址非法，请重新保存"}
+        ok = webhook_adapter.send_dingtalk(
+            url, title, body, preferences.get_dingtalk_webhook_secret(), max_attempts=1,
+        )
+    elif req.channel == "telegram":
+        token = preferences.get_telegram_bot_token()
+        chat_id = preferences.get_telegram_chat_id()
+        if not token or not chat_id:
+            return {"ok": False, "detail": "尚未配置 Telegram Bot Token 或 Chat ID，请先保存"}
+        if not webhook_adapter.is_valid_telegram_token(token):
+            return {"ok": False, "detail": "已保存的 Telegram Bot Token 格式非法，请重新保存"}
+        ok = webhook_adapter.send_telegram(token, chat_id, title, body, max_attempts=1)
+    elif req.channel == "pushplus":
+        token = preferences.get_pushplus_token()
+        if not token:
+            return {"ok": False, "detail": "尚未配置 PushPlus token，请先保存"}
+        ok = webhook_adapter.send_pushplus(token, title, body, max_attempts=1)
+    else:  # qqbot
+        endpoint = preferences.get_qqbot_endpoint()
+        target_id = preferences.get_qqbot_target_id()
+        if not endpoint or not target_id:
+            return {"ok": False, "detail": "尚未配置 QQ OneBot 端点或目标，请先保存"}
+        if not webhook_adapter.is_valid_qqbot_endpoint(endpoint):
+            return {"ok": False, "detail": "已保存的 OneBot 端点非法，请重新保存"}
+        ok = webhook_adapter.send_qqbot(
+            endpoint,
+            preferences.get_qqbot_token(),
+            preferences.get_qqbot_target_type(),
+            target_id,
             title,
             body,
             max_attempts=1,

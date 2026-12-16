@@ -50,6 +50,14 @@ _SESSION_STARTS = (dt_time(9, 30), dt_time(13, 0))
 #: 周几判断里 —— 长睡一次错过开盘比多醒几次糟得多, 30 分钟复检一次最稳。
 _IDLE_MAX_SLEEP = 1800
 
+#: 启动后先等多久再开始第一轮 (秒) —— 让行情/维表初始化完, 避免刚起容器就抢资源。
+_STARTUP_WAIT = 20
+
+#: 连续失败退避: 最多翻几倍、翻倍后上限多少秒 (v0.3.83, 见 `loop()`)。
+#: 10 秒间隔 × 2^5 = 320 秒, 用 `_MAX_BACKOFF_INTERVAL` 夹到 300 秒。
+_MAX_BACKOFF_STREAK = 5
+_MAX_BACKOFF_INTERVAL = 300
+
 #: 判断「配置里已存的 cookie 是不是登录态」时看这几个键 (v0.3.74, 用户 m42323)。
 #: 只用来给界面显示, 不参与任何请求 —— cookie 真伪由雪球接口说了算。
 _COOKIE_HINT_KEYS = ("xq_a_token", "xqat", "xq_is_login", "u", "xq_r_token")
@@ -86,6 +94,13 @@ class XueqiuFollowService:
         self.stopping = threading.Event()
         self._last_tick_at: float | None = None
         self._last_error: str | None = None
+        #: v0.3.83: 上一轮 tick 实际耗时 (秒), 以及下一次 tick 的 epoch 时刻 —— 给界面
+        #: 显示「跑一轮花多久 / 下次几秒后」。间隔压到 10 秒后这两个数字很关键:
+        #: 若单轮耗时接近间隔, 实际频率就被拖慢, 靠它才看得出来。
+        self._last_tick_elapsed: float | None = None
+        self._next_tick_at: float | None = None
+        #: 连续出错轮数, 驱动 `poll_interval(backoff=True)` 的自适应退避。
+        self._fail_streak: int = 0
         # v0.3.72 (用户 m41668 第二条): 浏览器登录窗口。只有本机 (Windows 有桌面)
         # 能起; NAS 上 start() 会直接给出可读降级提示, 不影响其它功能。
         self._login: LoginSession | None = None
@@ -654,27 +669,63 @@ class XueqiuFollowService:
 
     def loop(self) -> None:
         # 启动后先等 20 秒, 让行情/维表初始化完, 避免刚起容器就抢资源
-        if self.stopping.wait(20):
+        if self.stopping.wait(_STARTUP_WAIT):
             return
         while not self.stopping.is_set():
             gate = self.session_gate()
             if not gate["active"]:
                 # 非交易时段完全不请求雪球 (用户 2026-11-19: 收盘后别再请求, 免得被限流)
+                self._fail_streak = 0
                 self.stopping.wait(float(gate["sleep_seconds"]))
                 continue
+            started = time.monotonic()
             try:
-                self.tick()
+                result = self.tick()
             except Exception:  # noqa: BLE001
                 logger.exception("xueqiu_follow tick failed")
-            interval = self.poll_interval()
-            self.stopping.wait(interval)
+                result = {"results": [{"status": "error", "message": "tick 异常"}]}
+            self._last_tick_elapsed = round(time.monotonic() - started, 2)
+            errors = [r for r in (result.get("results") or []) if r.get("status") == "error"]
+            # v0.3.83 (用户 m46478 / m46516): 间隔降到 10 秒之后必须自己会「松手」。
+            # 连续有目标报错 (多半是雪球风控/连不上) 就把间隔翻倍, 最多拉到 10 倍且
+            # 不超过 5 分钟; 一轮全成功立刻归零回到配置值。这样既满足「跑得快」,
+            # 又不会在真被限流时把雪球打成仇人。
+            if errors:
+                self._fail_streak = min(self._fail_streak + 1, _MAX_BACKOFF_STREAK)
+            else:
+                self._fail_streak = 0
+            interval = self.poll_interval(backoff=True)
+            self._next_tick_at = time.time() + interval
+            self.stopping.wait(self._tick_delay(interval))
 
-    def poll_interval(self) -> int:
-        """当前轮询间隔 (秒), 走 store 的夹紧规则 (60 ~ 86400)。"""
+    def poll_interval(self, *, backoff: bool = False) -> int:
+        """当前轮询间隔 (秒), 走 store 的夹紧规则 (10 ~ 86400)。
+
+        `backoff=True` 时按连续失败次数翻倍 (人工「跟一次」与状态展示用不到)。
+        """
         try:
-            return store._clamp_interval(store.load_config(self.data_dir).get("interval_seconds"))
+            base = store._clamp_interval(store.load_config(self.data_dir).get("interval_seconds"))
         except Exception:  # noqa: BLE001
-            return int(store.DEFAULT_CONFIG["interval_seconds"])
+            base = int(store.DEFAULT_CONFIG["interval_seconds"])
+        if not backoff or not self._fail_streak:
+            return base
+        grown = base * (2 ** min(self._fail_streak, _MAX_BACKOFF_STREAK))
+        return int(min(_MAX_BACKOFF_INTERVAL, max(base, grown)))
+
+    def _tick_delay(self, interval: int) -> float:
+        """把下一次 tick 对齐到整 interval 边界 (相对 epoch)。
+
+        v0.3.83: 用户要「本机与 NAS 独立各跑一份, 但两边跟出来不能差太多」。
+        两端钟表都由 NTP 同步, 只要 tick 发生在同一条 wall-clock 网格上
+        (例如每 10 秒的 :00), 两边拿到的实时价就是同一时刻的价 —— 这比「各自
+        从进程启动那刻起每隔 10 秒」少一层系统性错位。已在等待里扣掉本轮耗时,
+        本轮跑得慢时也不会把等待叠加成双倍间隔。
+        """
+        if interval <= 0:
+            return 0.0
+        now = time.time()
+        delay = interval - (now % interval)
+        return float(min(delay, interval))
 
     def session_gate(self, now: datetime | None = None) -> dict:
         """现在该不该请求雪球。
@@ -748,6 +799,20 @@ class XueqiuFollowService:
             "last_tick_at": self._last_tick_at,
             "last_error": self._last_error,
             "gate": gate,
+            # v0.3.83 (用户 m46478 / m46516): 间隔压到 10 秒后, 界面必须能看出
+            # 「实际按什么节奏在跑」—— 配置值、退避后的真实间隔、上一轮耗时、
+            # 下次还剩几秒, 四项一起给, 免得用户以为设了 10 秒就真是 10 秒。
+            "cadence": {
+                "configured_seconds": store._clamp_interval(cfg.get("interval_seconds")),
+                "effective_seconds": self.poll_interval(backoff=True),
+                "min_seconds": store.MIN_INTERVAL_SECONDS,
+                "last_tick_elapsed": self._last_tick_elapsed,
+                "next_in_seconds": (
+                    round(max(0.0, self._next_tick_at - time.time()), 1)
+                    if self._next_tick_at else None
+                ),
+                "fail_streak": self._fail_streak,
+            },
             # v0.3.72: 浏览器登录窗口的实时状态 (idle/waiting/success/failed…)
             "login": self.login_state(),
         }
@@ -885,6 +950,9 @@ class XueqiuFollowService:
         # 用户分不清是待成交、已成交还是已经取消。这里在读取时按订单号去模拟盘
         # 台账取**当前**状态, 只改返回值, 不动磁盘。
         # 账户在 target 上 (last_orders 的行里没有 account 字段)。
+        # v0.3.107 (用户 m12573): 已成交的卖出单补上这笔的已实现盈亏 (FIFO,
+        # 含买卖费用), 界面「跟单记录」才能看出每笔跟卖赚了/亏了多少。
+        pnl_cache: dict[str, dict[str, dict]] = {}
         for t in targets:
             acc = str(t.get("account") or "").strip()
             for row in (t.get("last_orders") or []):
@@ -906,6 +974,17 @@ class XueqiuFollowService:
                     row["fill_price"] = live.get("fill_price")
                 if live.get("reason"):
                     row["status_reason"] = live.get("reason")
+                if row.get("status") == "filled" and row.get("side") == "sell":
+                    if acc not in pnl_cache:
+                        try:
+                            pnl_cache[acc] = paper.fill_realized_pnl(self.data_dir, acc)
+                        except Exception:  # noqa: BLE001
+                            pnl_cache[acc] = {}
+                    hit = pnl_cache[acc].get(oid)
+                    if hit:
+                        row["realized_pnl"] = hit["pnl"]
+                        row["pnl_pct"] = hit["pnl_pct"]
+                        row["pnl_cost"] = hit["cost"]
         missing = [
             str(r.get("symbol") or "").upper()
             for r in rows
@@ -954,7 +1033,11 @@ class ConfigIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool | None = None
     dry_run: bool | None = None
-    interval_seconds: int | None = Field(default=None, ge=60, le=86400)
+    # v0.3.83: 边界跟着 store 的夹紧规则走, 不再写死 60 —— 否则 `_clamp_interval`
+    # 已经把下限放到 10 秒了, 界面却仍会被 422 挡在门外 (实测: 设 15 秒 → 422
+    # 「Input should be greater than or equal to 60」, 配置根本落不了盘)。
+    interval_seconds: int | None = Field(
+        default=None, ge=store.MIN_INTERVAL_SECONDS, le=store.MAX_INTERVAL_SECONDS)
     cookie: str | None = Field(default=None, max_length=4096)
 
 

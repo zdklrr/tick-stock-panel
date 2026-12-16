@@ -308,10 +308,32 @@ def test_malformed_rows_are_skipped_not_faked() -> None:
 
 def test_datalen_scales_with_window_and_caps() -> None:
     now = datetime(2026, 11, 2, 15, 0)
-    assert _datalen_for_window(None, now) == MAX_DATALEN  # 全深度直接给上限
-    short = _datalen_for_window(now - timedelta(days=1), now)
+    assert _datalen_for_window(None, now, now) == MAX_DATALEN  # 全深度直接给上限
+    short = _datalen_for_window(now - timedelta(days=1), now, now)
     assert 2 * 238 <= short <= MAX_DATALEN
-    assert _datalen_for_window(now - timedelta(days=30), now) == MAX_DATALEN
+    assert _datalen_for_window(now - timedelta(days=30), now, now) == MAX_DATALEN
+
+
+def test_datalen_counts_back_from_now_not_from_window_end() -> None:
+    """历史窗口必须从「现在」回溯, 否则拿回的全是窗口之后的尾部。
+
+    v0.3.100 实测: 上游只按 datalen 返回截至**现在**的尾部。补 2026-12-04
+    时若按 end-start 只申请 646 根, 这 646 根全落在 12-05 之后, 12-04 一根
+    不含 → 判定「补 0 根」。这是分钟线到处缺的直接原因。
+    """
+    target = datetime(2026, 12, 4, 9, 30)
+    end = datetime(2026, 12, 4, 15, 5)
+    now = datetime(2026, 12, 10, 3, 0)      # 补拉时真实“现在”在 6 天后
+    fresh = _datalen_for_window(target, end, now)
+    naive = _datalen_for_window(target, end, end)   # 旧口径: 按窗口跨度算
+    assert fresh == MAX_DATALEN                    # 6 天跨度 → 顶到上限
+    assert naive < fresh
+    # 单日窗口(现在就在当日收盘后)不需要多要
+    same_day = _datalen_for_window(
+        datetime(2026, 12, 9, 9, 30), datetime(2026, 12, 9, 15, 5),
+        datetime(2026, 12, 9, 15, 30),
+    )
+    assert 2 * 238 <= same_day <= MAX_DATALEN
 
 
 # ===== provider 层: 多标的与软失败 =====
@@ -396,7 +418,7 @@ def test_capability_declaration() -> None:
     assert provider.name == "sina"
     assert provider.builtin is True
     assert provider.minute_history_days == 4  # 浅源: 1023 根 1m ≈ 4.3 交易日
-    assert set(provider.config.datasets) == {"minute", "full_minute"}
+    assert set(provider.config.datasets) == {"minute", "full_minute", "realtime"}
     assert availability() == (True, "")  # 免费无 Key, 恒可用且不抛
     # 新浪无全市场批量分钟端点 → 故意不实现, 服务据此降级为仅修复轮
     assert not hasattr(provider, "get_intraday_latest")
@@ -412,19 +434,27 @@ def test_close_releases_client() -> None:
 
 
 def test_test_dataset_reports_rows_and_is_json_safe() -> None:
-    bars = [_bar(_day_at(_TODAY, "09:31:00")), _bar(_day_at(_TODAY, "09:32:00"))]
+    # minute 分支的窗口尾是 datetime.now(): 用「昨天」的 bar 才不会被
+    # end_dt 过滤掉 (开盘前跑测试时, 今天 09:31 比 now 还晚 —— 历史遗留的时刻
+    # 依赖缺陷)。full_minute 分支按 today_only 过滤, 反而必须用今天。
+    bars = [
+        _bar(_day_at(_YESTERDAY, "09:31:00")),
+        _bar(_day_at(_YESTERDAY, "09:32:00")),
+        _bar(_day_at(_TODAY, "09:31:00")),
+        _bar(_day_at(_TODAY, "09:32:00")),
+    ]
     provider = _provider(_FakeClient({"600000.SH": bars}))
 
     minute = provider.test_dataset("minute", ["600000.SH"])
     assert minute["provider"] == "sina"
     assert minute["dataset"] == "minute"
-    assert minute["rows"] == 2
+    assert minute["rows"] >= 2
     assert isinstance(minute["preview"][0]["datetime"], str)  # datetime → ISO 字符串
 
     full = provider.test_dataset("full_minute", ["600000.SH"])
     assert full["rows"] == 2
 
-    unsupported = provider.test_dataset("daily")
+    unsupported = provider.test_dataset("financial")
     assert unsupported["rows"] == 0
     assert "error" in unsupported
 
@@ -447,7 +477,7 @@ def test_plugin_manifest_contract() -> None:
     assert manifest["runtime"] == "none"
     assert manifest["entry"] == "app.plugins.sina.provider:SinaProvider"
     assert manifest["check"] == "app.plugins.sina.provider:availability"
-    assert list(manifest["datasets"]) == ["minute", "full_minute"]
+    assert list(manifest["datasets"]) == ["minute", "full_minute", "realtime"]
     # 免费源: 不得声明 Key 环境变量, 否则设置页会要求用户填 Key
     assert not manifest.get("api_key_env")
     assert "免费" in manifest["description"]

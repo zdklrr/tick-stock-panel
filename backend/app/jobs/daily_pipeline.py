@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from datetime import date as _date
+from datetime import time as _dt_time
 from pathlib import Path
 
 import polars as pl
@@ -22,8 +24,14 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from app.config import settings
 from app.indicators.pipeline import filter_halt_days, run_pipeline
-from app.market_time import cn_today
-from app.services import index_sync, instrument_sync, kline_sync, market_context_refresh
+from app.market_time import cn_now, cn_today
+from app.services import (
+    index_sync,
+    instrument_sync,
+    kline_sync,
+    market_context_refresh,
+    minute_gaps,
+)
 from app.services import preferences as _prefs
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.pools import get_pool
@@ -32,6 +40,16 @@ from app.tickflow.repository import KlineRepository
 logger = logging.getLogger(__name__)
 
 ProgressCb = Callable[..., None]
+
+# v0.3.84 (用户 m47157): 单个标的拉取失败的占比闸门。
+# 低于该比值视为「个别标的缺数据」, 只记 WARNING 继续后续 enriched/regime 定版;
+# 达到或超过才把 sync_daily 判为阶段失败 —— 否则一两只票查不到就会让整天的
+# 收盘定版与情绪周期全部不跑(923 上连续三天如此)。
+_DAILY_FAIL_RATIO_BLOCK = 0.5
+
+#: 收盘定型时刻 (北京时间)。与 app.market_time._CLOSE_SETTLED 同口径, 但这里
+#: 不能 import 那儿的私有常量, 故本地复制一份 (v0.3.85, 用户 m48936/m48941)。
+_CLOSE_SETTLED_TIME = _dt_time(15, 5)
 
 
 def _prune_partial_enriched_partitions(daily_dir: Path, enriched_dir: Path) -> list[str]:
@@ -427,16 +445,37 @@ def run_now(
         def _daily_chunk_progress(cur: int, tot: int) -> None:
             emit("sync_daily", 12 + int(33 * cur / tot),
                  f"日K 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
+        # v0.3.84 (用户 m47157): 补缺口分支也要收集失败标的。
+        #
+        # 原实现不传 failed_out, 单票失败只能靠 provider 抛异常上浮 —— 而抛异常
+        # 会把整轮已取数据一起作废, 盘后管道就此中断, enriched/regime 永远停在
+        # 盘中快照。现在拉取层改成「已取批次照常落盘 + 失败名单上浮」, 这里把
+        # 名单收下来: 少量失败只记 WARNING(不阻断后续 enriched/regime 定版),
+        # 大面积失败才计入 stage_errors 让任务显式失败。
+        batch_failed_symbols: list[str] = []
         written_daily = kline_sync.sync_and_persist_daily_batch(
             universe, repo, capset,
             start_date=_dt.combine(start_date, _dt.min.time()),
             end_date=_dt.combine(today, _dt.min.time()),
             on_chunk_done=_daily_chunk_progress,
+            failed_out=batch_failed_symbols,
         )
         gap_days = (today - start_date).days
         new_daily_days = gap_days
         emit("sync_daily", 45, f"日K 完成,覆盖 {gap_days} 天")
-        logger.info("sync_daily: [%s ~ %s] done, %d days", start_date, today, gap_days)
+        logger.info("sync_daily: [%s ~ %s] done, %d days, failed=%d",
+                    start_date, today, gap_days, len(batch_failed_symbols))
+        if batch_failed_symbols:
+            total = len(universe) or 1
+            ratio = len(batch_failed_symbols) / total
+            preview = ", ".join(batch_failed_symbols[:10])
+            more = "" if len(batch_failed_symbols) <= 10 else f" 等 {len(batch_failed_symbols)} 只"
+            message = f"日K补缺口有 {len(batch_failed_symbols)} 只标的拉取失败: {preview}{more}"
+            if ratio >= _DAILY_FAIL_RATIO_BLOCK:
+                stage_errors.append(message)
+                logger.warning("sync_daily: %s (占比 %.1f%%, 视为阶段失败)", message, ratio * 100)
+            else:
+                logger.warning("sync_daily: %s (占比 %.1f%%, 不阻断后续定版)", message, ratio * 100)
     else:
         # 首次：无任何数据 → batch 拉 1 年
         start_date = today - _td(days=365)
@@ -839,11 +878,98 @@ def run_now(
             emit("sync_minute", 90 + int(3 * cur / tot),
                  f"分钟K 批次 {cur}/{tot}" + (f" [{seg_label}]" if seg_label else ""),
                  stage_pct=int(100 * cur / tot), skip_log=True)
-        written_minute = kline_sync.sync_and_persist_minute(
-            minute_symbols, repo, capset, days=minute_days,
-            on_chunk_done=_minute_chunk_progress,
-        )
         minute_dir = repo.store.data_dir / "kline_minute"
+        # v0.3.100 (用户 m05435「需要能及时更新」): 盘后同步改成缺口驱动。
+        # 原实现从本地最新分钟K追尾增量, 收盘后最新时间就是 15:00, 追尾区间为空 ——
+        # 于是当日更早的缺口永远补不上 (实测 2026-12-09 全天 09:30-13:00 全缺,
+        # 只因盘中服务每轮要 19 分钟, 分区里只留下几次零星快照)。
+        # 现在先体检最近 minute_days 个交易日, 只按「该有而没有」的标的逐日补拉,
+        # 走 sync_and_persist_minute(repair_date=...) 的整日窗口 + missing_only 写盘。
+        now_hm = (cn_now().hour, cn_now().minute)
+        stock_universe = minute_symbols
+        try:
+            etf_set = repo.get_etf_symbol_set()
+            if etf_set:
+                stock_universe = [s for s in minute_symbols if s not in etf_set]
+        except Exception as e:  # noqa: BLE001 — 拆不出 ETF 就按全量处理
+            logger.debug("sync_minute: etf split skipped: %s", e)
+        gap_targets: dict[str, list[str]] = {}
+        try:
+            # 源只能「从现在往回数 N 根」, 深度外的日期物理上补不出来 —— 把窗口
+            # 裁到源深度内, 否则盘后每天都对 11-26/11-27 这类日子空跑几百秒。
+            minute_provider_obj, minute_fb, _err = kline_sync._resolve_minute_provider(
+                preferences.get_minute_data_provider()
+            )
+            depth = None
+            if not minute_fb and minute_provider_obj is not None:
+                depth = getattr(minute_provider_obj, "minute_history_days", None)
+            gap_targets = minute_gaps.recent_gap_targets(
+                minute_dir, today=today, now_hm=now_hm,
+                days=minute_days, universe=stock_universe,
+                daily_dir=repo.store.data_dir / "kline_daily",
+                source_depth_days=depth,
+            )
+        except Exception as e:  # noqa: BLE001 — 体检失败退回原来的追尾增量
+            logger.warning("minute gap scan failed, fall back to tail sync: %s", e)
+            written_minute = kline_sync.sync_and_persist_minute(
+                minute_symbols, repo, capset, days=minute_days,
+                on_chunk_done=_minute_chunk_progress,
+            )
+        else:
+            total_gap = sum(len(v) for v in gap_targets.values())
+            if total_gap:
+                emit("sync_minute", 90,
+                     f"分钟K缺口补拉: {len(gap_targets)} 个交易日, {total_gap} 个标的日")
+                logger.info("sync_minute: gap repair %d days / %d symbol-days",
+                            len(gap_targets), total_gap)
+                done_box = {"n": 0}
+
+                def _gap_progress(cur: int, tot: int, seg_label: str = "") -> None:
+                    done_box["n"] += 1
+                    emit("sync_minute", 91,
+                         f"分钟K缺口补拉 {seg_label} {cur}/{tot} "
+                         f"(第 {done_box['n']}/{len(windows)} 段)", skip_log=True)
+
+                # 连续几天缺同一批标的时合并成一次区间补拉 —— 每个标的只发一次
+                # 请求就能拿回整段。跨度必须按「首日→新日」算 (链式累积会超),
+                # 且压在 3 个自然日内: sina 单次 datalen 上限 1023 根 ≈ 4.3 个交易日,
+                # 实测 11-27~12-04 (6 个交易日) 会要求 1428 根, 结果首日被截成
+                # 只剩 13:48~15:00 —— 补了等于没补。
+                windows: list[tuple[str, str, list[str]]] = []
+                for day_key in sorted(gap_targets):
+                    group = gap_targets[day_key]
+                    if not group:
+                        continue
+                    if windows:
+                        first, _last, prev = windows[-1]
+                        same_set = len(prev) == len(group) and set(prev) == set(group)
+                        span = (_date.fromisoformat(day_key) - _date.fromisoformat(first)).days
+                        if same_set and span <= 3:
+                            windows[-1] = (first, day_key, prev)
+                            continue
+                    windows.append((day_key, day_key, list(group)))
+
+                for first, last, group in windows:
+                    span = first if first == last else f"{first}~{last}"
+                    try:
+                        written_minute += kline_sync.sync_and_persist_minute(
+                            group, repo, capset,
+                            repair_date=_date.fromisoformat(first),
+                            repair_end=_date.fromisoformat(last) if last != first else None,
+                            asset_type="stock", on_chunk_done=_gap_progress,
+                        )
+                    except Exception as e:  # noqa: BLE001 — 单段失败不阻断其它段
+                        logger.warning("sync_minute repair %s failed: %s", span, e)
+                        stage_errors.append(f"minute repair {span}: {e}")
+            else:
+                # 最近窗口已完整: 仍跑一次追尾增量 —— 它的窗口在收盘后通常为空
+                # (last_dt 已是 15:00) 或只含当日尾巴, 成本极低; 但它是新增标的
+                # 与「本地最新日落后于今天」场景的唯一兜底, 不能省。
+                logger.info("sync_minute: 最近 %d 个交易日分钟K已完整, 走追尾增量", minute_days)
+                written_minute = kline_sync.sync_and_persist_minute(
+                    minute_symbols, repo, capset, days=minute_days,
+                    on_chunk_done=_minute_chunk_progress,
+                )
         minute_cover_days = len(list(minute_dir.glob("date=*"))) if minute_dir.exists() else 0
         emit("sync_minute", 93, f"分钟K完成,覆盖 {minute_cover_days} 天")
         logger.info("sync_minute: [%s ~ %s] done, %d days", minute_start, today, minute_cover_days)
@@ -1163,6 +1289,25 @@ def settle_paper(
     except Exception as e:  # noqa: BLE001 — 取分区失败就只结当日, 别把结算整条拖死
         logger.warning("paper_settle: 读 enriched 分区失败, 仅结算 %s: %s", today, e)
         trading_days = [today]
+
+    # v0.3.85 (用户 m48936/m48941): 收盘定型(15:05)前不要结算「今天」。
+    #
+    # 盘中 enriched 只是正在变的快照, 拿它定版会把「盘中价」写进历史净值。虽然
+    # 盘后管道/收盘定版会重算覆盖同一行(settle_day 按日期 upsert), 但只要盘后那步
+    # 又没跑成(11-27 就是被 cancel), 这条半成品行就会当成最终净值留下来, 之后
+    # 走势/回撤/胜率全部基于它算。
+    #
+    # 注意: 「今日盈亏」**不受**此影响 —— `overview()` 取的是 `date < today` 的最后
+    # 一行 nav 作基准, 写不写今天的行都不会改基准。这里纯粹是为了不落半成品历史。
+    #
+    # 判据: 只有当传入的 `today` **就是真实今天**(cn_today) 且当前时刻还没到收盘
+    # 定型点时, 才把末尾那天剔掉; 传历史日期(补跑/测试)一律照常补。
+    if trading_days and trading_days[-1] == today and today == cn_today():
+        from app.market_time import cn_now
+
+        if cn_now().time() < _CLOSE_SETTLED_TIME:
+            trading_days = trading_days[:-1]
+
     if not trading_days:
         return totals
 
@@ -1242,6 +1387,146 @@ def settle_paper(
     return totals
 
 
+def seal_after_close(*, repo=None, reason: str = "", data_dir=None) -> dict:
+    """收盘定版: 只用本地已落盘的日K, 把当天 enriched 与情绪周期重算成收盘值。
+
+    v0.3.84 (用户 m47157)。盘后管道在 `sync_daily` 阶段被数据源限流打死
+    (923 实测: `FuyaoError: HTTP 429: /api/a-share/prices/historical`),
+    或被重任务执行槽的 1200s 排队上限取消时, 当天的 enriched 会一直停留在
+    盘中快照 (11-27 的 quote_ts 是 15:00:29), 而 `detect_stale_dates` 只比
+    mtime —— 只要 regime 在快照之后写过一次, 就再也不认为它过期, 于是看板
+    涨停家数与情绪周期永久停在盘中值, 只能靠用户手动去「市场环境」点重算。
+
+    本函数不拉任何网络数据, 只读本地 parquet 重算, 因此可以在失败路径上
+    安全调用, 也可以重复调用 (幂等: 数据已是收盘值时不产生任何写入)。
+
+    返回摘要 dict, 永不抛异常给调用方。
+    """
+    out: dict = {"reason": reason, "pruned": [], "partial": [], "written": 0,
+                 "regime_days": 0, "regime_skipped": "", "errors": [],
+                 "settle_days": [], "settle_filled": 0, "settle_expired": 0,
+                 "settle_errors": []}
+    try:
+        root = Path(data_dir) if data_dir is not None else Path(settings.data_dir)
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"data_dir: {e}")
+        return out
+
+    daily_dir = root / "kline_daily"
+    enriched_dir = root / "kline_daily_enriched"
+    if not daily_dir.exists() or not enriched_dir.exists():
+        out["errors"].append("日K或 enriched 目录不存在")
+        return out
+
+    # 1) 删掉「收盘价与官方日线不符」与「symbol 覆盖不全」的 enriched 分区。
+    #    这两步是管道里已有的成熟机制 (_prune_*), 只是原来只在管道内跑。
+    try:
+        out["partial"] = _prune_partial_enriched_partitions(daily_dir, enriched_dir)
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"prune_partial: {e}")
+    try:
+        out["pruned"] = _prune_stale_price_partitions(daily_dir, enriched_dir)
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"prune_stale: {e}")
+
+    # 2) 删掉的分区对 run_pipeline 来说就是「新日期」, 用向后增量补齐;
+    #    没有删除时该调用会立即返回 0 (无新日期), 不做全量重算。
+    if out["partial"] or out["pruned"]:
+        try:
+            out["written"] = run_pipeline(data_dir=root, new_dates_only=True)
+        except Exception as e:  # noqa: BLE001
+            out["errors"].append(f"run_pipeline: {e}")
+
+    # 3) 刷新 DuckDB 视图与内存缓存, 让 /api/overview/market 立刻读到新数据
+    if out["written"]:
+        try:
+            if repo is None:
+                from app.tickflow.repository import DataStore
+
+                repo = KlineRepository(DataStore(root))
+            _refresh_single_view(repo, "kline_enriched")
+            _invalidate("enriched")
+            warn_if_enriched_too_thin(root)
+        except Exception as e:  # noqa: BLE001
+            out["errors"].append(f"refresh_view: {e}")
+
+    # 4) 情绪周期: compute_regime_incremental 会同时看「缺日」与「stale」。
+    #    detect_stale_dates 在 v0.3.84 增加了盘中快照判据, 所以这里能把
+    #    「用 15:00 快照算出来的 regime」找出来重算。
+    #
+    #    与 `pipeline_regime_enabled` 开关的关系: 该开关默认 False 的本意是
+    #    「别在盘后管道里做首次全量回填」(几百天 × 5000 只, 内存与耗时都高)。
+    #    但一旦 regime 表已经有历史, 这里的补算就永远是增量(通常 0~2 天),
+    #    代价极小 —— 若仍受开关限制, 用户就会遇到「数据明明有历史, 但收完盘
+    #    情绪周期还是盘中值, 必须手动去市场环境点重算」(用户 m47157 原话)。
+    #    所以: 有历史 → 无条件增量补算; 无历史 → 尊重开关, 不做全量回填。
+    try:
+        from app.api.regime import invalidate_regime_cache
+        from app.services import regime_builder
+
+        if repo is None:
+            from app.tickflow.repository import DataStore
+
+            repo = KlineRepository(DataStore(root))
+        has_history = False
+        try:
+            hist = regime_builder.load_regime_history(root)
+            has_history = hist is not None and not hist.is_empty()
+        except Exception:  # noqa: BLE001 — 读不到就按无历史处理
+            has_history = False
+        if not has_history and not _prefs.get_pipeline_regime_enabled():
+            out["regime_skipped"] = "无历史且 pipeline_regime_enabled=False, 不做首次全量回填"
+        else:
+            rows = regime_builder.compute_regime_incremental(repo, root)
+            out["regime_days"] = rows.height if rows is not None and not rows.is_empty() else 0
+            if out["regime_days"]:
+                invalidate_regime_cache()
+                logger.info("seal_after_close: 情绪周期重算 %d 天", out["regime_days"])
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"regime: {e}")
+
+    # 4.5) 模拟盘结算补跑 (v0.3.85, 用户 m48936/m48941)。
+    #
+    # 为什么必须在这里补: `settle_paper` 原来只有两个调用点 —— 管道 Step 2.8 与
+    # `_pipeline_then_refresh` 的 `except Exception` 兜底。而 `JobCancelledError`
+    # 继承自 **BaseException**(对齐 asyncio.CancelledError), 所以「排队等槽超时被
+    # 取消」这条路径连 `except Exception` 都进不去, 结算一次都不会跑。923 实测
+    # 2026-11-27 就是这样: 26 个账户的 nav 全部停在 11-26, 11-30 的「今日盈亏」
+    # 实际跨了 11-27 + 11-30 两个交易日 (用户问「盈利占比都对吧 / 今日亏损等等」
+    # 就是发现了这个)。
+    #
+    # 结算只读本地 parquet, 不依赖联网, 且 settle_day 本身幂等 (订单状态与
+    # corp_action 台账守卫), 重复调用安全 —— 所以放在定版末尾无条件补一次。
+    try:
+        if repo is None:
+            from app.tickflow.repository import DataStore
+
+            repo = KlineRepository(DataStore(root))
+        settled = settle_paper(repo, cn_today())
+        out["settle_days"] = settled.get("days") or []
+        out["settle_filled"] = int(settled.get("filled") or 0)
+        out["settle_expired"] = int(settled.get("expired") or 0)
+        out["settle_errors"] = list(settled.get("errors") or [])[:5]
+        if out["settle_days"]:
+            logger.info(
+                "seal_after_close: 模拟盘补结算 %d 天 (%s), 成交 %d 笔",
+                len(out["settle_days"]), ",".join(out["settle_days"]),
+                out["settle_filled"],
+            )
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"paper_settle: {e}")
+
+    # 5) 看板 5 秒内存缓存必须清掉, 否则页面还会显示旧数字
+    try:
+        from app.api.overview import invalidate_overview_cache
+
+        invalidate_overview_cache()
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"overview_cache: {e}")
+
+    return out
+
+
 def _run_tracked(fn, job_label: str) -> bool:
     """调度触发时包装 JobStore 跟踪，确保同步历史有记录。
 
@@ -1279,11 +1564,30 @@ def _run_tracked(fn, job_label: str) -> bool:
     except JobCancelledError:
         # 已由 terminate() 标记失败(卡死/手动取消), 拉取线程在分块回调处自行退出
         logger.warning("scheduled %s cancelled: job_id=%s", job_label, job_id)
-    except Exception:
+    except Exception as e:  # noqa: BLE001
         logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
-        job_store.fail(job_id, f"scheduled {job_label} failed")
+        # v0.3.84 (用户 m47157): 失败原因要能被用户看到。
+        # 原来只写 "scheduled daily_pipeline failed", 前端任务面板只有一句
+        # 无信息量的失败, 用户完全不知道为什么涨停家数/情绪周期没更新
+        # (923 上真实原因是 `FuyaoError: HTTP 429: /api/a-share/prices/historical`)。
+        reason = f"{type(e).__name__}: {e}".strip()
+        job_store.fail(job_id, f"scheduled {job_label} failed: {reason}")
     finally:
         release_run_slot(job_id)
+
+    if not succeeded:
+        # v0.3.84 (用户 m47157): 盘后没跑成时, 立刻兜底做一次「收盘定版 + 情绪周期重算」。
+        #
+        # 原实现失败就结束, 当天的 enriched 与 regime 会一直停在盘中快照
+        # (11-27 的 quote_ts 停在 15:00:29), 而 `detect_stale_dates` 只比 mtime,
+        # 一旦 regime 在 15:19 写过就再也不认为它过期 —— 于是数据永久陈旧, 只能
+        # 靠用户手动去「市场环境」点重算。这里在失败路径上补一次轻量兜底:
+        # 只重算「已经落盘的当日日K」的 enriched 与 regime, 不再拉任何网络数据。
+        try:
+            outcome = seal_after_close(repo=None, reason=f"{job_label} 未完成")
+            logger.info("scheduled %s 兜底收盘定版完成: %s", job_label, outcome)
+        except Exception:  # noqa: BLE001
+            logger.exception("scheduled %s 兜底收盘定版失败", job_label)
     return succeeded
 
 
@@ -1508,6 +1812,49 @@ def _maybe_push_review(content: str, meta: dict) -> None:
                     email_body,
                 )
                 logger.info("review push(email) %s", "sent" if ok else "failed")
+            elif ch == "dingtalk":
+                url = preferences.get_dingtalk_webhook_url()
+                if not url:
+                    logger.info("review push(dingtalk) skipped: webhook not configured")
+                    continue
+                full_body = (f"**{subtitle}**\n\n{content}" if subtitle else content)
+                ok = webhook_adapter.send_dingtalk_markdown(
+                    url, "每日复盘", full_body, preferences.get_dingtalk_webhook_secret()
+                )
+                logger.info("review push(dingtalk) %s", "sent" if ok else "failed")
+            elif ch == "telegram":
+                token = preferences.get_telegram_bot_token()
+                chat_id = preferences.get_telegram_chat_id()
+                if not token or not chat_id:
+                    logger.info("review push(telegram) skipped: bot token/chat id not configured")
+                    continue
+                full_body = (f"{subtitle}\n\n{content}" if subtitle else content)
+                ok = webhook_adapter.send_telegram(token, chat_id, "每日复盘", full_body)
+                logger.info("review push(telegram) %s", "sent" if ok else "failed")
+            elif ch == "pushplus":
+                token = preferences.get_pushplus_token()
+                if not token:
+                    logger.info("review push(pushplus) skipped: token not configured")
+                    continue
+                full_body = (f"{subtitle}\n\n{content}" if subtitle else content)
+                ok = webhook_adapter.send_pushplus(token, "每日复盘", full_body)
+                logger.info("review push(pushplus) %s", "sent" if ok else "failed")
+            elif ch == "qqbot":
+                endpoint = preferences.get_qqbot_endpoint()
+                target_id = preferences.get_qqbot_target_id()
+                if not endpoint or not target_id:
+                    logger.info("review push(qqbot) skipped: endpoint/target not configured")
+                    continue
+                full_body = (f"{subtitle}\n\n{content}" if subtitle else content)
+                ok = webhook_adapter.send_qqbot(
+                    endpoint,
+                    preferences.get_qqbot_token(),
+                    preferences.get_qqbot_target_type(),
+                    target_id,
+                    "每日复盘",
+                    full_body,
+                )
+                logger.info("review push(qqbot) %s", "sent" if ok else "failed")
             # 未来更多渠道在此追加分支
     except Exception as e:  # noqa: BLE001
         logger.warning("review push error: %s", e)
@@ -1533,6 +1880,24 @@ def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
         misfire_grace_time=7200,  # 复盘非关键, 允许 2 小时内补跑
         replace_existing=True,
     )
+
+
+def _seal_job_time(schedule: dict):
+    """盘后「收盘定版」守护任务的执行时刻 = 盘后管道开始时间 + 60 分钟。
+
+    管道正常时 15:35 启动、十几分钟跑完, 60 分钟后这次守护只做值级校验并
+    立即返回 (幂等, 不重算); 管道失败/被取消时它才真正修数据。上限夹到 23:30,
+    避免用户把管道排到深夜时守护跨到第二天。
+    """
+    from datetime import time as dt_time
+
+    try:
+        h = int(schedule.get("hour", 15))
+        m = int(schedule.get("minute", 35))
+    except (TypeError, ValueError):
+        h, m = 15, 35
+    total = min(h * 60 + m + 60, 23 * 60 + 30)
+    return dt_time(total // 60, total % 60)
 
 
 def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOScheduler:
@@ -1615,6 +1980,33 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                             timezone="Asia/Shanghai"),
         id="daily_pipeline",
         misfire_grace_time=3600,
+        replace_existing=True,
+    )
+
+    # 盘后定版守护: 在盘后管道之后再跑一次「收盘定版」(v0.3.84, 用户 m47157)。
+    #
+    # 为什么要独立排一次: 管道可能根本没跑成 —— 923 实测 11-23/25/26 连续三天在
+    # sync_daily 阶段被扶摇 429 打死, 11-27 又因重任务槽排队 1200s 被 cancelled。
+    # `_run_tracked` 的失败兜底只在「任务真的进入了 run_with_capacity」时才生效,
+    # 排队超时那条路径连 fn 都没执行; 而容器重启/进程被杀的场合更是完全没有兜底。
+    # 这里按「管道开始时间 + 60 分钟」固定排一次, 只读本地 parquet, 幂等无副作用。
+    seal_at = _seal_job_time(sched)
+
+    def _seal_task(on_progress=None):
+        emit = on_progress or _noop
+        emit("seal", 5, "收盘定版: 校验 enriched 收盘价与情绪周期…")
+        outcome = seal_after_close(repo=repo, reason="scheduled after-close seal")
+        emit("done", 100, f"收盘定版完成: 重算 {outcome.get('written', 0)} 天 enriched"
+                          f" / {outcome.get('regime_days', 0)} 天情绪周期")
+        return outcome
+
+    scheduler.add_job(
+        lambda: _run_tracked(_seal_task, "after_close_seal"),
+        trigger=CronTrigger(day_of_week="mon-fri",
+                            hour=seal_at.hour, minute=seal_at.minute,
+                            timezone="Asia/Shanghai"),
+        id="after_close_seal",
+        misfire_grace_time=7200,
         replace_existing=True,
     )
 

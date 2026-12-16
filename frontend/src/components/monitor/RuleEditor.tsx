@@ -88,6 +88,10 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
   const feishuConfigured = !!(prefs?.feishu_webhook_url)
   const wecomConfigured = !!(prefs?.wecom_webhook_url)
   const customConfigured = !!(prefs?.custom_webhook_url)
+  const dingtalkConfigured = !!(prefs?.dingtalk_webhook_url)
+  const telegramConfigured = !!(prefs?.telegram_bot_token && prefs?.telegram_chat_id)
+  const pushplusConfigured = !!(prefs?.pushplus_token)
+  const qqbotConfigured = !!(prefs?.qqbot_endpoint && prefs?.qqbot_target_id)
   const emailConfigured = !!(
     prefs?.email_smtp_config?.host
     && prefs.email_smtp_config.from_address
@@ -1577,6 +1581,29 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
             )}
           </label>
 
+          {([
+            ['dingtalk', '钉钉', '群机器人 Webhook', dingtalkConfigured],
+            ['telegram', 'Telegram', 'Bot API', telegramConfigured],
+            ['pushplus', '微信', 'PushPlus', pushplusConfigured],
+            ['qqbot', 'QQ', 'OneBot HTTP API', qqbotConfigured],
+          ] as const).map(([key, label, sub, configured]) => (
+            <label key={key} className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={(draft.webhook_channels ?? []).includes(key)}
+                onChange={() => toggleChannel(key)}
+                className="h-3 w-3 accent-accent cursor-pointer"
+              />
+              <span className="text-[11px] text-foreground">{label}</span>
+              <span className="text-[9px] text-muted">{sub}</span>
+              {(draft.webhook_channels ?? []).includes(key) && (
+                <span className={`ml-auto text-[9px] ${configured ? 'text-emerald-500' : 'text-warning'}`}>
+                  {configured ? '已配置' : '未配置'}
+                </span>
+              )}
+            </label>
+          ))}
+
         </div>
 
         {/* 勾选了某渠道但该渠道地址未配置 → 提示前往设置 */}
@@ -1587,6 +1614,10 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
           if (selected.includes('wecom') && !wecomConfigured) unconfigured.push('企业微信')
           if (selected.includes('custom') && !customConfigured) unconfigured.push('第三方系统')
           if (selected.includes('email') && !emailConfigured) unconfigured.push('邮件')
+          if (selected.includes('dingtalk') && !dingtalkConfigured) unconfigured.push('钉钉')
+          if (selected.includes('telegram') && !telegramConfigured) unconfigured.push('Telegram')
+          if (selected.includes('pushplus') && !pushplusConfigured) unconfigured.push('微信')
+          if (selected.includes('qqbot') && !qqbotConfigured) unconfigured.push('QQ')
           if (unconfigured.length === 0) return null
           return (
             <p className="text-[10px] leading-relaxed text-warning/80">
@@ -1602,6 +1633,10 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
           if (selected.includes('wecom') && wecomConfigured) ready.push('企业微信')
           if (selected.includes('custom') && customConfigured) ready.push('第三方系统')
           if (selected.includes('email') && emailConfigured) ready.push('邮件')
+          if (selected.includes('dingtalk') && dingtalkConfigured) ready.push('钉钉')
+          if (selected.includes('telegram') && telegramConfigured) ready.push('Telegram')
+          if (selected.includes('pushplus') && pushplusConfigured) ready.push('微信')
+          if (selected.includes('qqbot') && qqbotConfigured) ready.push('QQ')
           if (ready.length === 0) return null
           return (
             <p className="text-[10px] leading-relaxed text-muted">

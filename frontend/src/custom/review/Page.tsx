@@ -108,6 +108,10 @@ export function ReviewPage() {
   const feishuConfigured = !!(prefs.data?.feishu_webhook_url)
   const wecomConfigured = !!(prefs.data?.wecom_webhook_url)
   const customConfigured = !!(prefs.data?.custom_webhook_url)
+  const dingtalkConfigured = !!(prefs.data?.dingtalk_webhook_url)
+  const telegramConfigured = !!(prefs.data?.telegram_bot_token && prefs.data?.telegram_chat_id)
+  const pushplusConfigured = !!(prefs.data?.pushplus_token)
+  const qqbotConfigured = !!(prefs.data?.qqbot_endpoint && prefs.data?.qqbot_target_id)
   const emailConfigured = !!(
     prefs.data?.email_smtp_config?.host
     && prefs.data.email_smtp_config.from_address
@@ -556,6 +560,34 @@ export function ReviewPage() {
                       {emailConfigured ? '已配置' : '未配置'}
                     </span>
                   </button>
+                  {([
+                    ['dingtalk', '钉钉', '群机器人 Webhook', dingtalkConfigured],
+                    ['telegram', 'Telegram', 'Bot API', telegramConfigured],
+                    ['pushplus', '微信', 'PushPlus', pushplusConfigured],
+                    ['qqbot', 'QQ', 'OneBot HTTP API', qqbotConfigured],
+                  ] as const).map(([key, label, sub, configured]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      disabled={pushMut.isPending}
+                      onClick={() => togglePushChannel(key)}
+                      className={cn(
+                        'flex w-full items-center gap-2 rounded-btn border px-2.5 py-1.5 text-left transition-colors disabled:opacity-50',
+                        reviewPushChannels.includes(key)
+                          ? 'border-accent/40 bg-accent/10'
+                          : 'border-border/60 bg-base/40 hover:bg-base/60',
+                      )}
+                    >
+                      <span className={cn('flex h-3 w-3 shrink-0 items-center justify-center rounded border', reviewPushChannels.includes(key) ? 'border-accent bg-accent text-white' : 'border-border')}>
+                        {reviewPushChannels.includes(key) && <Check className="h-2.5 w-2.5" />}
+                      </span>
+                      <span className="text-[11px] text-foreground">{label}</span>
+                      <span className="text-[9px] text-muted">{sub}</span>
+                      <span className={cn('ml-auto text-[9px]', configured ? 'text-emerald-500' : 'text-warning')}>
+                        {configured ? '已配置' : '未配置'}
+                      </span>
+                    </button>
+                  ))}
                 </div>
 
                 {/* 推送触发方式: auto=归档即推 / manual=仅归档不自动外发 */}
@@ -597,6 +629,10 @@ export function ReviewPage() {
                     || (reviewPushChannels.includes('wecom') && !wecomConfigured)
                     || (reviewPushChannels.includes('custom') && !customConfigured)
                     || (reviewPushChannels.includes('email') && !emailConfigured)
+                    || (reviewPushChannels.includes('dingtalk') && !dingtalkConfigured)
+                    || (reviewPushChannels.includes('telegram') && !telegramConfigured)
+                    || (reviewPushChannels.includes('pushplus') && !pushplusConfigured)
+                    || (reviewPushChannels.includes('qqbot') && !qqbotConfigured)
                   ) && (
                     <Link to="/settings?tab=monitoring&highlight=webhooks" className="ml-1 text-accent hover:underline" onClick={() => setShowSchedule(false)}>
                       前往配置 →

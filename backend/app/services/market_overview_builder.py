@@ -70,6 +70,26 @@ def _board(symbol: str) -> str:
     return "其他"
 
 
+#: 五档快照对涨跌停名单的最低覆盖率。低于该行数时不承认五档结论(v0.3.84)。
+#: 923 实测 11-27 只覆盖 212/437 = 48%, 却据此扣掉 6 只「假涨停」。
+_SEALED_MIN_COVERAGE = 0.95
+
+
+def _sealed_coverage_ok(sealed_map: dict, limit_syms: set[str]) -> bool:
+    """五档快照是否覆盖了涨(跌)停名单里的绝大多数标的。
+
+    覆盖率 = 名单里被五档实际返回的只数 / 名单只数。名单为空时视为无需修正(True)。
+    覆盖率不足时上层不扣减 fake_up/fake_down —— 否则「只查了一小半」会被当成
+    「全都查过且其余都真封板」, 数字反而比不修正更错。
+    """
+    if not limit_syms:
+        return True
+    if not sealed_map:
+        return False
+    covered = sum(1 for sym in sealed_map if str(sym) in limit_syms)
+    return covered / len(limit_syms) >= _SEALED_MIN_COVERAGE
+
+
 # 注: 原 _score(value, low, high) 已迁至 app.services.emotion_score.score_of ——
 # 情绪评分的区间与权重现由用户可配置, 归一化函数须与配置同处一个模块。
 # regime_builder 保留同名实现 (其区间是 A 股分位数校准的另一套口径, 不共用)。
@@ -484,18 +504,29 @@ def build_market_overview(
     sealed_ready = False
     fake_up = 0
     fake_down = 0
+    _up_syms = {str(r.get("symbol")) for r in limit_up_rows if r.get("symbol")}
+    _down_syms = {str(r.get("symbol")) for r in limit_down_rows if r.get("symbol")}
     if depth_service:
         up_map = depth_service.get_sealed_map(as_of, is_down=False)
         down_map = depth_service.get_sealed_map(as_of, is_down=True)
         sealed_ready = bool(up_map or down_map) and depth_service.is_sealed_ready(as_of)
+        # v0.3.84 (用户 m47157): 五档快照只覆盖了一部分涨跌停股时, 绝不能据此扣减。
+        #
+        # 923 实测: 11-27 收盘后 15:17/15:18 两次 depth.batch 只拿到 212 只
+        # (当日涨停 437 只), 其中 6 只 ask1_vol > 0 被判「假涨停」, 于是看板
+        # 显示 431/0, 而真实答案是 437/1 —— 缺的 225 只根本没被检查过, 却被
+        # 当成「全部检查完毕、其余都是真涨停」。这是覆盖率不足导致的错扣。
+        # 覆盖率按「涨/跌停名单里被五档实际覆盖到的比例」算, 两个方向各自判定。
+        if sealed_ready:
+            sealed_ready = _sealed_coverage_ok(up_map, _up_syms) and _sealed_coverage_ok(
+                down_map, _down_syms
+            )
         if up_map:
-            _up_syms = {str(r.get("symbol")) for r in limit_up_rows if r.get("symbol")}
             fake_up = sum(
                 1 for sym, v in up_map.items()
                 if v.get("sealed") is False and str(sym) in _up_syms
             )
         if down_map:
-            _down_syms = {str(r.get("symbol")) for r in limit_down_rows if r.get("symbol")}
             fake_down = sum(
                 1 for sym, v in down_map.items()
                 if v.get("sealed") is False and str(sym) in _down_syms

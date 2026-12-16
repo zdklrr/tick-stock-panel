@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -31,16 +32,31 @@ def atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None
 
 
 def atomic_write_parquet(df: pl.DataFrame, path: Path) -> None:
-    """parquet 版原子写: 先写 `<name>.tmp` 再替换, 与 repository / kline_sync 的
+    """parquet 版原子写: 先写临时文件再替换, 与 repository / kline_sync 的
     `_atomic_write_parquet` 同语义。
 
     直接 `df.write_parquet(path)` 在进程被 kill (dev.sh 清端口用 kill -9)、断电或
     磁盘写满时会留下半截文件, 之后读侧 `read_parquet` / `scan_parquet` 整条报错。
-    `.tmp` 后缀不匹配 `*.parquet` glob, 不会被视图误读。Windows 下目标正被并发读取时
-    由 `replace_with_retry` 短退避穿过。
+    临时文件后缀是 `.tmp`, 不匹配 `*.parquet` glob, 不会被视图误读。
+    Windows 下目标正被并发读取时由 `replace_with_retry` 短退避穿过。
+
+    临时文件名带 uuid (v0.3.85, 用户 m48936/m48941): 原先固定用 `<name>.parquet.tmp`,
+    两个写入方并发写同一张表 (923 上 `market context catchup` 循环与手动刷新/探针
+    同时写 `regime_history/part.parquet`) 时, 先完成的一方 `os.replace` 把 tmp 移走,
+    另一方随后 `os.replace` 就报 `FileNotFoundError: part.parquet.tmp -> part.parquet`
+    —— regime 写入直接失败, 表现成「情绪周期不更新」。带上 uuid 后每个写入方各写
+    自己的临时文件, 只有替换阶段互相竞争, 而那已由 replace_with_retry 处理。
     """
     from app.tickflow.repository import replace_with_retry  # 惰性导入, 避免模块级环
 
-    tmp = path.with_name(path.name + ".tmp")
-    df.write_parquet(tmp)
-    replace_with_retry(tmp, path)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        df.write_parquet(tmp)
+        replace_with_retry(tmp, path)
+    except BaseException:
+        # 写盘/替换失败时别把临时文件留在数据目录里 (git 与备份扫描都会看到它)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise

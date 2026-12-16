@@ -44,8 +44,13 @@ def test_prev_close_reads_across_partitions_with_extra_quote_ts(tmp_path):
 def test_read_daily_bar_reads_across_partitions_with_extra_quote_ts(tmp_path):
     _mixed_partitions(tmp_path)
 
-    assert paper.read_daily_bar(tmp_path, SYM, "stock", "2026-10-08") == pytest.approx({"open": 10.52, "close": 10.62})
-    assert paper.read_daily_bar(tmp_path, SYM, "stock", "2026-09-30") == pytest.approx({"open": 10.61, "close": 10.71})
+    # v0.3.66 起 read_daily_bar 额外返回 high/low (判「涨停价挂单当天是否开板」
+    # 只能靠当日最低价), 断言随之补齐 —— 本用例要锁的仍是「跨分区 schema 差异
+    # 不能让整次读取变成 None」。
+    assert paper.read_daily_bar(tmp_path, SYM, "stock", "2026-10-08") == pytest.approx(
+        {"open": 10.52, "close": 10.62, "high": 10.72, "low": 10.42})
+    assert paper.read_daily_bar(tmp_path, SYM, "stock", "2026-09-30") == pytest.approx(
+        {"open": 10.61, "close": 10.71, "high": 10.81, "low": 10.51})
 
 
 def test_index_close_reads_across_partitions_with_extra_quote_ts(tmp_path):

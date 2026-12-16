@@ -36,6 +36,72 @@ def test_to_kline_frame_parses_rows():
     assert f["amount"].to_list() == [0.0, 0.0]
 
 
+def test_to_kline_frame_reads_amount_from_newfqkline_row():
+    """v0.3.95: newfqkline 行第 9 位是成交额(万元), 必须折算成元写进 amount。
+
+    旧 `kline/kline` 只有 6 列, 拿不到成交额 → 本地 ETF/指数日K 的 amount 全是 0,
+    只有 TickFlow 写进去的那几天有真实值。510300 @2026-12-04 实测
+    1589223.58 万元 = 1.5892e10 元, 与 TickFlow 权威值 15892235848.0 一致。
+    """
+    rows = [
+        ["2026-12-04", "4.152", "4.080", "4.154", "4.069", "38800066.00", {}, "6.70", "1589223.58", "0.000", "0.000"],
+    ]
+    f = idf.to_kline_frame(rows, "510300.SH")
+    assert f.height == 1
+    assert f["volume"].to_list() == [38800066.0]
+    assert f["amount"].to_list() == [1589223.58 * 1e4]
+
+
+def test_to_kline_frame_zero_amount_stays_zero():
+    """成交额字段为 0 或非数值时保持 0.0 旧语义, 不能写成 NaN/负数。"""
+    rows = [
+        ["2026-12-04", "4.152", "4.080", "4.154", "4.069", "100", {}, "0.0", "0", "0.000", "0.000"],
+        ["2026-12-05", "4.152", "4.080", "4.154", "4.069", "100", {}, "0.0", "-1.5", "0.000", "0.000"],
+    ]
+    f = idf.to_kline_frame(rows, "510300.SH")
+    assert f["amount"].to_list() == [0.0, 0.0]
+
+
+def test_fetch_falls_back_to_legacy_when_newfqkline_empty(monkeypatch):
+    """newfqkline 空结果 → 打旧接口; 旧接口的行没有成交额但照样能用。"""
+    calls: list[str] = []
+
+    def _fake_fetch_rows(url: str, ts_symbol: str) -> list[list]:
+        calls.append(url)
+        if "newfqkline" in url:
+            return []
+        return [["2026-12-04", "4.152", "4.080", "4.154", "4.069", "100"]]
+
+    monkeypatch.setattr(idf, "_fetch_rows", _fake_fetch_rows)
+    rows = idf.fetch_tencent_daily("sh510300")
+    assert len(calls) == 2 and "newfqkline" in calls[0] and "kline/kline" in calls[1]
+    assert rows == [["2026-12-04", "4.152", "4.080", "4.154", "4.069", "100"]]
+    # 旧接口行没有成交额 → amount 仍 0.0 (不是崩, 也不是 NaN)
+    assert idf.to_kline_frame(rows, "510300.SH")["amount"].to_list() == [0.0]
+
+
+def test_fetch_falls_back_when_newfqkline_raises(monkeypatch):
+    """newfqkline 抛异常 → 退回旧接口, 不向上抛。"""
+
+    def _fake_fetch_rows(url: str, ts_symbol: str) -> list[list]:
+        if "newfqkline" in url:
+            raise OSError("remote closed")
+        return [["2026-12-04", "4.152", "4.080", "4.154", "4.069", "100"]]
+
+    monkeypatch.setattr(idf, "_fetch_rows", _fake_fetch_rows)
+    assert idf.fetch_tencent_daily("sh510300")[0][0] == "2026-12-04"
+
+
+def test_fetch_returns_empty_when_both_endpoints_fail(monkeypatch):
+    """两条链都失败 → 返 [], 永不抛。"""
+
+    def _boom(url: str, ts_symbol: str) -> list[list]:
+        raise OSError("network down")
+
+    monkeypatch.setattr(idf, "_fetch_rows", _boom)
+    assert idf.fetch_tencent_daily("sh510300") == []
+
+
 def test_to_kline_frame_filters_bad_rows():
     rows = [
         ["2026-11-03", "4005.25", "0", "4028.74", "3969.55", "1"],        # close<=0 丢
@@ -125,7 +191,7 @@ def test_fresh_data_short_circuits(monkeypatch, tmp_path):
     for d, c in zip(days, closes, strict=True):
         part = table / f"date={d.isoformat()}"
         part.mkdir(parents=True, exist_ok=True)
-        pl.DataFrame({"symbol": ["510300"], "date": [d], "close": [float(c)]}).write_parquet(
+        pl.DataFrame({"symbol": ["510300.SH"], "date": [d], "close": [float(c)]}).write_parquet(
             part / "part.parquet"
         )
     r = idf.ensure_timing_index_fresh(tmp_path)
@@ -145,7 +211,7 @@ def test_backfill_recovers_stale_timing(monkeypatch, tmp_path):
     for i, d in enumerate(days):
         part = table / f"date={d.isoformat()}"
         part.mkdir(parents=True, exist_ok=True)
-        pl.DataFrame({"symbol": ["510300"], "date": [d], "close": [4.0 + 0.01 * i]}).write_parquet(
+        pl.DataFrame({"symbol": ["510300.SH"], "date": [d], "close": [4.0 + 0.01 * i]}).write_parquet(
             part / "part.parquet"
         )
 
@@ -163,11 +229,11 @@ def test_backfill_recovers_stale_timing(monkeypatch, tmp_path):
     assert r["ok"] is True
     assert r["reason"] == "backfilled"
     # ETF 目标代码无后缀 (与 market_timing 主候选一致), 指数带 .SH
-    assert set(r["fetched"]) == {"000300.SH", "510300"}
+    assert set(r["fetched"]) == {"000300.SH", "510300.SH"}
     # v0.3.45: **只写本地缺的交易日**, 不是把源站的 91 根全写一遍。
     # 本地有 80 天 (停在 6 天前), 源站给 91 天 → 缺 11 天 → 只写 11 行。
     # 指数表本地一张都没有 (全新安装) → 全量也受 `_MAX_WRITE_ROWS` 限流, 只写 20 行。
-    assert r["fetched"]["510300"] == 11
+    assert r["fetched"]["510300.SH"] == 11
     assert r["fetched"]["000300.SH"] == idf._MAX_WRITE_ROWS
 
     # 回补后 trend_timing 应恢复到今天
@@ -203,7 +269,7 @@ def test_internal_error_never_raises(monkeypatch, tmp_path):
 def test_cooldown_prevents_refetch(monkeypatch, tmp_path):
     import time as _time
 
-    monkeypatch.setattr(idf, "_last_fetch_at", {"000300.SH": _time.time(), "510300": _time.time()})
+    monkeypatch.setattr(idf, "_last_fetch_at", {"000300.SH": _time.time(), "510300.SH": _time.time()})
     fetched = {"n": 0}
 
     def _fake_fetch(ts_symbol, bars=idf._BARS):
@@ -217,7 +283,7 @@ def test_cooldown_prevents_refetch(monkeypatch, tmp_path):
     for i, d in enumerate(stale_days):
         part = table / f"date={d.isoformat()}"
         part.mkdir(parents=True, exist_ok=True)
-        pl.DataFrame({"symbol": ["510300"], "date": [d], "close": [4.0 + 0.01 * i]}).write_parquet(
+        pl.DataFrame({"symbol": ["510300.SH"], "date": [d], "close": [4.0 + 0.01 * i]}).write_parquet(
             part / "part.parquet"
         )
     r = idf.ensure_timing_index_fresh(tmp_path)
@@ -227,7 +293,7 @@ def test_cooldown_prevents_refetch(monkeypatch, tmp_path):
     assert r["ok"] is True
     assert r["reason"] == "cooling"
     assert r["fetched"] == {}
-    assert set(r["cooldown"]) == {"000300.SH", "510300"}
+    assert set(r["cooldown"]) == {"000300.SH", "510300.SH"}
 
 
 def test_intraday_bar_refetches_with_short_cooldown(monkeypatch):
@@ -241,17 +307,17 @@ def test_intraday_bar_refetches_with_short_cooldown(monkeypatch):
     monkeypatch.setattr(mt, "_expected_as_of", lambda now=None: date(2026, 11, 5))
 
     # 刚拉过 (2 分钟前) → 盘中冷却 5 分钟未到, 不重取
-    monkeypatch.setitem(idf._last_fetch_at, "510300", time.time() - 120)
-    assert idf._should_refetch("2026-11-05", "510300", force=False) is False
+    monkeypatch.setitem(idf._last_fetch_at, "510300.SH", time.time() - 120)
+    assert idf._should_refetch("2026-11-05", "510300.SH", force=False) is False
 
     # 6 分钟前拉过 → 盘中该重取
-    monkeypatch.setitem(idf._last_fetch_at, "510300", time.time() - 360)
-    assert idf._should_refetch("2026-11-05", "510300", force=False) is True
+    monkeypatch.setitem(idf._last_fetch_at, "510300.SH", time.time() - 360)
+    assert idf._should_refetch("2026-11-05", "510300.SH", force=False) is True
 
     # 收盘后 (16:00) 且当天只拉过一次盘中 → 也要补一次定型
     monkeypatch.setattr(mt, "_cn_now", lambda: _cn(2026, 11, 5, 16, 0))
-    monkeypatch.setitem(idf._last_fetch_at, "510300", time.time() - 3600)
-    assert idf._should_refetch("2026-11-05", "510300", force=False) is True
+    monkeypatch.setitem(idf._last_fetch_at, "510300.SH", time.time() - 3600)
+    assert idf._should_refetch("2026-11-05", "510300.SH", force=False) is True
 
 
 def test_intraday_flag_soft_when_settled(monkeypatch):
@@ -261,5 +327,5 @@ def test_intraday_flag_soft_when_settled(monkeypatch):
     monkeypatch.setattr(mt, "_cn_now", lambda: _cn(2026, 11, 5, 16, 0))
     monkeypatch.setattr(mt, "_expected_as_of", lambda now=None: date(2026, 11, 5))
     # 收盘后 (15:50) 已经抓过 → 定型完成, 10 分钟内不再重取
-    monkeypatch.setitem(idf._last_fetch_at, "510300", _cn(2026, 11, 5, 15, 50).timestamp())
-    assert idf._should_refetch("2026-11-05", "510300", force=False) is False
+    monkeypatch.setitem(idf._last_fetch_at, "510300.SH", _cn(2026, 11, 5, 15, 50).timestamp())
+    assert idf._should_refetch("2026-11-05", "510300.SH", force=False) is False

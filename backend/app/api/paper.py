@@ -402,6 +402,15 @@ def list_orders(request: Request, status: str | None = None, account: str = Quer
                 o["today"] = None
     except Exception as e:  # noqa: BLE001
         logger.warning("pending today 判读失败: %s", e)
+    # v0.3.98 (用户 m04234): 涨停/跌停排队单的挂单时刻。用户要的是「涨停板买不进去,
+    # 就把时间显示出来, 只不过是排队中」—— reason 里那句「买不进」不带时间, 界面上
+    # 看不出自己是什么时候挂上去的、排了多久才成交。非排队单为 None, 前端不渲染。
+    for o in orders:
+        try:
+            o["queue"] = paper.queue_view(o)
+        except Exception as e:  # noqa: BLE001 - 展示增强失败不影响订单列表
+            logger.warning("queue_view 失败 %s: %s", o.get("id"), e)
+            o["queue"] = None
     return {"orders": orders}
 
 
@@ -417,6 +426,14 @@ def cancel_order(request: Request, order_id: str, account: str = Query(paper.DEF
 def list_trades(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     fills = paper.load_fills(_data_dir(request), _acc(request, account))
     fills.sort(key=lambda f: f.get("seq", 0), reverse=True)
+    # v0.3.98 (用户 m04234): 排队成交的行带上挂单时刻, 前端写「09:34 排队 → 16:37 成交」。
+    # 普通即时成交 queue=None, 台账展示与老版本一致。
+    for f in fills:
+        try:
+            f["queue"] = paper.fill_queue_view(f)
+        except Exception as e:  # noqa: BLE001 - 展示增强失败不影响台账
+            logger.warning("fill_queue_view 失败 %s: %s", f.get("seq"), e)
+            f["queue"] = None
     return {"fills": fills}
 
 

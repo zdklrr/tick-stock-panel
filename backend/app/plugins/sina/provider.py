@@ -6,9 +6,10 @@ loader 扫描注册后, 各 service 无需改动即可路由。
 实现数据集:
   - minute      分钟K: 单标的 HTTP 拉取, scale 1/5/15/30/60, 原始不复权价
   - full_minute 全量分钟: 修复轮 get_intraday_batch (当日窗口逐标的)
+  - realtime    全市场实时快照: hq.sinajs.cn 批量接口 (GBK 解码, 需 Referer), 作为实时备用源
   - 未实现 get_intraday_latest — 新浪没有全市场批量分钟端点, 服务自动降级为
     「仅修复轮」模式 (盘中节奏下限抬到 60s)
-未声明 daily/realtime/depth5/adj_factor/financial → provider_has_dataset 为 False,
+未声明 daily/depth5/adj_factor/financial → provider_has_dataset 为 False,
 对应数据集自动回退 TickFlow。
 
 单位与口径 (CONTRIBUTING §3, 2026-11 实测, 不可凭字段名推断):
@@ -29,10 +30,13 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -42,7 +46,21 @@ from app.plugins.sina.client import MAX_DATALEN, SinaClient, SinaError
 logger = logging.getLogger(__name__)
 
 # 只声明真实提供的数据集; 其余数据集 provider_has_dataset 返回 False → 回退 tickflow
-_DATASETS = ("minute", "full_minute")
+_DATASETS = ("minute", "full_minute", "realtime")
+
+# ---- 实时快照 (hq.sinajs.cn) ----
+_HQ_URL = "https://hq.sinajs.cn/list={codes}"
+_HQ_HEADERS = {"Referer": "https://finance.sina.com.cn"}
+_HQ_BATCH = 80  # 每批代码数
+_HQ_BATCH_INTERVAL_S = 0.05  # 批间隔 50ms
+_HQ_UNIVERSE_TTL_S = 300.0  # 维表标的池缓存 5 分钟
+_hq_universe_cache: tuple[float, list[str]] = (0.0, [])
+
+_REALTIME_FIELDS = (
+    "symbol", "name", "last_price", "prev_close", "open", "high", "low",
+    "volume", "amount", "change_pct", "change_amount", "amplitude",
+    "turnover_rate", "timestamp", "session",
+)
 
 # 契约 freq → 上游 scale (实测 scale 支持 1/5/15/30/60)
 _FREQ_SCALE = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "60m": 60}
@@ -66,6 +84,32 @@ _SUPPORTED_ASSET_TYPES = frozenset({"stock", "etf", "index"})
 _BARS_PER_DAY = 238  # 实测 1m 一交易日根数 (14:58/14:59 收盘集合竞价无独立分钟)
 _MINUTE_INTERVAL_S = 0.08  # 单标的请求节流 (与 tdx 同档; 实测裸请求约 0.07s)
 _BEIJING = ZoneInfo("Asia/Shanghai")
+
+# 并发修复轮 (v0.3.100, 用户 m05435「需要能及时更新」)。
+#
+# 原始实现是「全市场单线程逐标的 × 0.08s 节流」: 5897 只 × 0.08s ≈ 470s 纯节流,
+# 加上单请求 ~0.12s 的网络往返, 实测一轮 19 分钟 —— 覆盖永远追不上实时, 分钟分区
+# 只能拿到上午/下午零星几个快照 (2026-12-09 实测: 一天只落 14 轮, 09:30-13:00
+# 整段缺失)。这里改成有界线程池并发拉取, 把一轮压到数十秒量级。
+#
+# 并发度取 8: 新浪该接口无鉴权、按 IP 限速较宽松; 8 路 × 每路 0.08s 节流相当于
+# 100 请求/秒的上限, 实测稳定不触发 403 (SinaError 会被软跳过, 不会打断整轮)。
+_SINA_FETCH_WORKERS = 8
+# 单轮并发下的节流: 用「每 worker 间隔」而非「全局间隔」, 否则并发等于白做。
+_MINUTE_INTERVAL_PER_WORKER_S = 0.05
+
+# 分钟K 软失败容错 (v0.3.102, 用户 m08613)。
+#
+# 真实事故: 2026-12-10 15:51 的盘后全市场同步里, 5897 只中有一只抛 SinaError, 整轮
+# 窗口直接 fail-closed 丢弃 → 当日分钟分区根本没落 → 盘后结算拿不到「挂单后开没开
+# 板」的分钟证据, 排队单退回日线全天口径, 于是 10:27 挂的涨停买单在 15:51 按板价
+# 成交。用户看到的正是「收盘过后肯定不能成交啊」。
+#
+# 单标的瞬时抖动 (网络重传 / 上游限速) 不该让整轮白跑, 所以: 每只重试 1 次; 仍失败
+# 则软跳过并计数; 只有失败面超过 20% (那时是上游整体不可用) 才抛给上层 fail-closed。
+_SINA_MINUTE_RETRIES = 1
+_SINA_MINUTE_RETRY_SLEEP_S = 0.2
+_SINA_MAX_FAIL_RATIO = 0.2
 
 
 def availability() -> tuple[bool, str]:
@@ -101,6 +145,101 @@ def _beijing_naive(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value
     return value.astimezone(_BEIJING).replace(tzinfo=None)
+
+
+def _to_sina_code(symbol: str) -> str:
+    """`600000.SH` / `000001.SZ` / `430047.BJ` → `sh600000`/`sz000001`/`bj430047`。"""
+    s = str(symbol or "").strip().lower()
+    if not s:
+        return ""
+    if s.startswith(("sh", "sz", "bj")):
+        return s
+    code, _, suffix = s.partition(".")
+    suffix = suffix.upper()
+    if suffix in ("SH", "SZ", "BJ"):
+        return suffix.lower() + code
+    # 裸码按交易所前缀推断 (与 free_daily.to_tencent_symbol 同口径)
+    if code[:1] in ("5", "6", "7"):
+        return "sh" + code
+    if code[:1] in ("0", "1", "2", "3"):
+        return "sz" + code
+    if code[:1] in ("4", "8"):
+        return "bj" + code
+    return ""
+
+
+def _from_sina_code(code: str) -> str:
+    """`sh600000` → `600000.SH`; 无法识别返回空串。"""
+    text = str(code or "").strip().lower()
+    if len(text) > 2 and text[:2] in ("sh", "sz", "bj"):
+        return text[2:] + "." + text[:2].upper()
+    return ""
+
+
+def _map_hq_snapshot(text: str, fallback_ms: int) -> list[dict]:
+    """新浪 hq 快照文本 → 标准 realtime record 列表 (单位按 CONTRIBUTING §3 换算)。
+
+    字段布局(逗号分隔, 0-based): 0=名称 1=今开 2=昨收 3=最新价 4=最高 5=最低
+    6=买一 7=卖一 8=成交量(股) 9=成交额(元) 30=日期 31=时间
+    32=涨跌额 33=涨跌幅(百分数) 34=最高 35=最低 37=换手率(百分数) 43=振幅(百分数)
+    volume 股→手 /100(向下取整); amount 元原样; 百分数→小数 ÷100。
+    """
+    out: list[dict] = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if "=" not in line:
+            continue
+        left, _, payload = line.partition("=")
+        # 真实变量名是 `var hq_str_sh600000`, 有两个下划线 → 取最后一段
+        code = left.strip().rsplit("_", 1)[-1].strip()
+        symbol = _from_sina_code(code)
+        if not symbol:
+            continue
+        parts = payload.strip().strip('";').split(",")
+        if len(parts) < 10:
+            continue
+        last = _to_float(parts[3])
+        prev = _to_float(parts[2])
+        if last is None or last <= 0:
+            continue  # 停牌/无价不伪造
+
+        def ratio(idx: int) -> float | None:
+            value = _to_float(parts[idx]) if idx < len(parts) else None
+            return None if value is None else value / 100.0
+
+        vol = _to_float(parts[8])
+        change_amount = _to_float(parts[32]) if len(parts) > 32 else None
+        if change_amount is None and last is not None and prev:
+            change_amount = last - prev
+        change_pct = ratio(33)
+        if change_pct is None and change_amount is not None and prev:
+            change_pct = change_amount / prev
+        stamp = fallback_ms
+        if len(parts) > 31 and len(parts[30]) == 8 and len(parts[31]) == 8:
+            try:
+                stamp = int(datetime.strptime(
+                    parts[30] + parts[31], "%Y%m%d%H%M%S"
+                ).replace(tzinfo=_BEIJING).timestamp() * 1000)
+            except ValueError:
+                pass
+        out.append({
+            "symbol": symbol,
+            "name": parts[0].strip() or None,
+            "last_price": last,
+            "prev_close": prev,
+            "open": _to_float(parts[1]),
+            "high": _to_float(parts[4]),
+            "low": _to_float(parts[5]),
+            "volume": math.floor(vol / 100.0) if vol is not None else None,
+            "amount": _to_float(parts[9]),
+            "change_pct": change_pct,
+            "change_amount": change_amount,
+            "amplitude": ratio(43),
+            "turnover_rate": ratio(37),
+            "timestamp": stamp,
+            "session": None,
+        })
+    return out
 
 
 def _safe_cb(cb: Callable[[int, int], None] | None, cur: int, total: int) -> None:
@@ -153,14 +292,28 @@ def _minute_rows(
     return out
 
 
-def _datalen_for_window(start_dt: datetime | None, end_dt: datetime) -> int:
+def _datalen_for_window(
+    start_dt: datetime | None, end_dt: datetime, now_dt: datetime | None = None,
+) -> int:
     """窗口 → 单次 datalen (交易日×238 + 余量, 封顶 MAX_DATALEN)。
 
-    start 缺省(全深度请求)直接给上限: 上游只保留约 4.3 个交易日, 多要也不会更多。
+    上游(新浪 1 分钟线)的参数语义是「从最新一根往回数 datalen 根」, 没有
+    start/end —— 它返回的永远是截至**现在**的尾部。所以要覆盖 [start, end]
+    这段历史窗口, 必须从「现在」回溯到 start, 而不是从 end 回溯到 start。
+
+    v0.3.100 之前按 end_dt 算跨度: 补 2026-12-04 时只申请 646 根(约 2.7 个
+    交易日), 返回的 646 根全落在 12-05 之后, 12-04 一根都不含 → 判定「补 0
+    根」, 盘后缺口于是永远补不上。这正是用户看到分钟线到处缺的直接原因。
+
+    窗口早于源深度时不假装能补: 仍按上限申请(拿回多少算多少), 是否算
+    「补不出来」由调用方按 minute_history_days 判定。
     """
     if start_dt is None:
         return MAX_DATALEN
-    span_days = max(0, (end_dt.date() - start_dt.date()).days)
+    anchor = now_dt or datetime.now(_BEIJING).replace(tzinfo=None)
+    # 已过去的窗口尾一定不晚于现在; 未来窗口(不该出现)按 end 兜底。
+    anchor = max(anchor, end_dt)
+    span_days = max(0, (anchor.date() - start_dt.date()).days)
     bars = int((span_days + 1) * 5 / 7 * _BARS_PER_DAY) + 2 * _BARS_PER_DAY
     return max(1, min(MAX_DATALEN, bars))
 
@@ -200,6 +353,105 @@ class SinaProvider:
             self._client = SinaClient()
         return self._client
 
+    # ---- realtime (全市场批量快照) ----
+    def _get_hq_universe(self) -> list[str]:
+        """标的池: 本地维表(个股/ETF/指数) ∪ 自选; 维表为空时仅自选。5 分钟缓存。"""
+        global _hq_universe_cache
+        from app.config import settings
+
+        data_dir = Path(settings.data_dir)
+        key = str(data_dir)
+        now = time.monotonic()
+        atm, cached = _hq_universe_cache
+        if cached and now - atm < _HQ_UNIVERSE_TTL_S:
+            return cached
+
+        symbols: set[str] = set()
+        for folder, filename in (
+            ("instruments", "instruments.parquet"),
+            ("instruments_etf", "instruments_etf.parquet"),
+            ("instruments_index", "instruments_index.parquet"),
+        ):
+            path = data_dir / folder / filename
+            try:
+                if path.exists():
+                    symbols.update(
+                        s for s in pl.read_parquet(path, columns=["symbol"])["symbol"].to_list() if s
+                    )
+            except Exception as e:  # noqa: BLE001
+                logger.debug("新浪行情: 维表读取失败 %s: %s", path, e)
+        if not symbols:
+            try:
+                from app.tickflow.pools import get_pool
+
+                symbols.update(get_pool("watchlist"))
+            except Exception as e:  # noqa: BLE001
+                logger.debug("新浪行情: 自选池读取失败: %s", e)
+                try:
+                    path = data_dir / "user_data" / "watchlist.parquet"
+                    if path.exists():
+                        symbols.update(
+                            s for s in pl.read_parquet(path, columns=["symbol"])["symbol"].to_list() if s
+                        )
+                except Exception as e2:  # noqa: BLE001
+                    logger.debug("新浪行情: 自选本地读取失败: %s", e2)
+
+        out = sorted(s for s in symbols if s)
+        _hq_universe_cache = (now, out)
+        return out
+
+    def get_realtime(self) -> list[dict]:
+        """全市场实时快照 → 内部 realtime record; 失败软返回空列表。"""
+        import httpx
+
+        universe = self._get_hq_universe()
+        if not universe:
+            logger.warning("新浪行情: 全市场标的池为空(维表与自选均无数据), 本轮跳过")
+            return []
+        records: list[dict] = []
+        fallback_ms = int(time.time() * 1000)
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                for start in range(0, len(universe), _HQ_BATCH):
+                    batch = universe[start:start + _HQ_BATCH]
+                    codes = [_to_sina_code(s) for s in batch]
+                    codes = [c for c in codes if c]
+                    if not codes:
+                        continue
+                    try:
+                        resp = client.get(_HQ_URL.format(codes=",".join(codes)),
+                                          headers=_HQ_HEADERS)
+                        resp.raise_for_status()
+                        text = resp.content.decode("gbk", errors="replace")
+                        records.extend(_map_hq_snapshot(text, fallback_ms))
+                    except Exception as e:  # noqa: BLE001
+                        logger.debug("新浪行情: 快照批次拉取失败(%d 只): %s", len(batch), e)
+                    if start + _HQ_BATCH < len(universe):
+                        time.sleep(_HQ_BATCH_INTERVAL_S)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("新浪行情: 全市场快照拉取失败: %s", e)
+            return []
+        return records
+
+    def get_realtime_indices(self, symbols: list[str]) -> list[dict] | None:
+        """指数实时快照(可选插件协议); 失败返回 None 保留上轮缓存。"""
+        import httpx
+
+        wanted = [s for s in dict.fromkeys(symbols or []) if s]
+        if not wanted:
+            return []
+        codes = [_to_sina_code(s) for s in wanted]
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.get(_HQ_URL.format(codes=",".join(c for c in codes if c)),
+                                  headers=_HQ_HEADERS)
+                resp.raise_for_status()
+                text = resp.content.decode("gbk", errors="replace")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("新浪行情: 指数快照拉取失败: %s", e)
+            return None
+        return _map_hq_snapshot(text, int(time.time() * 1000))
+
     # ---- minute ----
     def get_minute(
         self,
@@ -212,10 +464,16 @@ class SinaProvider:
     ) -> pl.DataFrame:
         """分钟K → 内部契约(symbol/datetime 北京墙钟 naive/ohlcv/volume 手/amount 元)。
 
-        单标的 HTTP 拉取(datalen 按窗口折算, 封顶 1023)。请求失败抛异常 —
-        契约: get_minute 抛异常时上层自动回退 TickFlow 重试。
-        个股/ETF/指数均支持 (上游同布局, volume 一律「股」); 未知 asset_type 或
-        未知 freq 空手而还 —— 注意上层对空帧不回退, 故白名单按实测能力给全。
+        单标的 HTTP 拉取(datalen 按窗口折算, 封顶 1023)。个股/ETF/指数均支持
+        (上游同布局, volume 一律「股」); 未知 asset_type 或未知 freq 空手而还 ——
+        注意上层对空帧不回退, 故白名单按实测能力给全。
+
+        v0.3.102 (用户 m08613): 从「一只失败整轮丢」改成**有容错的软失败**。
+        真实事故: 2026-12-10 15:51 盘后同步 5897 只全市场, 其中一只抛 SinaError 就
+        让整轮窗口全丢 → 当日分钟分区根本没写 → 盘后结算拿不到分钟证据, 排队单退回
+        日线口径按板价误成交 (用户看到的「15:51 收盘后还成交」)。现在单标的失败先
+        重试一次, 仍失败则软跳过并计数; 只有失败比例超过 ``_SINA_MAX_FAIL_RATIO``
+        (或全失败) 才抛异常 —— 那种情况是上游真的挂了, 上层的 fail-closed 才该生效。
         """
         scale = _FREQ_SCALE.get(str(freq or "").strip().lower())
         if not symbols or asset_type not in _SUPPORTED_ASSET_TYPES or scale is None:
@@ -229,14 +487,67 @@ class SinaProvider:
         )
         datalen = _datalen_for_window(start_dt, end_dt)
         total = len(symbols)
+        stats = {"failures": 0, "first_error": ""}
+        lock = threading.Lock()
+
+        def _one(symbol: str) -> list[dict]:
+            last_exc: Exception | None = None
+            for attempt in range(_SINA_MINUTE_RETRIES + 1):
+                try:
+                    bars = client.minute_bars(symbol, scale=scale, datalen=datalen)
+                except SinaError as e:
+                    last_exc = e
+                    if attempt < _SINA_MINUTE_RETRIES:
+                        time.sleep(_SINA_MINUTE_RETRY_SLEEP_S)
+                        continue
+                    raise
+                finally:
+                    time.sleep(_MINUTE_INTERVAL_PER_WORKER_S)
+                return _minute_rows(symbol, bars, start_dt, end_dt)
+            raise last_exc or SinaError(f"取数失败: {symbol}")
+
+        def _soft(symbol: str) -> list[dict] | None:
+            """取一只标的的行; 失败只记账并返回 None (不打断整轮)。"""
+            try:
+                return _one(symbol)
+            except SinaError as e:
+                with lock:
+                    stats["failures"] += 1
+                    if not stats["first_error"]:
+                        stats["first_error"] = str(e)
+                logger.debug("sina 分钟K %s 拉取失败(软跳过): %s", symbol, e)
+                return None
+
         parts: list[pl.DataFrame] = []
-        for i, symbol in enumerate(symbols):
-            # 请求失败应中止历史同步并标记失败, 不得作为无数据继续遍历全市场。
-            bars = client.minute_bars(symbol, scale=scale, datalen=datalen)
-            rows = _minute_rows(symbol, bars, start_dt, end_dt)
+        if total == 1:
+            rows = _one(symbols[0])  # 单标的没有「部分成功」可言, 保持硬失败
             parts.append(pl.DataFrame(rows, schema=_MINUTE_SCHEMA))
-            _safe_cb(on_chunk_done, i + 1, total)
-            time.sleep(_MINUTE_INTERVAL_S)
+            _safe_cb(on_chunk_done, 1, total)
+        else:
+            # 并发取数 (v0.3.100): 单线程 0.08s 节流下全市场一轮要十几分钟,
+            # 盘后 5 日窗口同步根本挤不进管道时间窗。按提交顺序消费结果以保证
+            # 进度回调单调递增; 个别标的失败不影响其余标的落地 (v0.3.102)。
+            with ThreadPoolExecutor(
+                max_workers=min(_SINA_FETCH_WORKERS, total),
+                thread_name_prefix="sina-minute",
+            ) as pool:
+                futures = [pool.submit(_soft, symbol) for symbol in symbols]
+                for i, fut in enumerate(futures):
+                    rows = fut.result()
+                    if rows is not None:
+                        parts.append(pl.DataFrame(rows, schema=_MINUTE_SCHEMA))
+                    _safe_cb(on_chunk_done, i + 1, total)
+            if stats["failures"] and stats["failures"] / total > _SINA_MAX_FAIL_RATIO:
+                # 失败面过大说明上游/网络整体不可用 —— 交给上层 fail-closed,
+                # 不能让残缺帧被当成「今天只有这些标的」写进分区。
+                raise SinaError(
+                    f"{stats['failures']}/{total} 只标的取数失败 (首个错误: {stats['first_error']})"
+                )
+            if stats["failures"]:
+                logger.warning(
+                    "sina 分钟K: %d/%d 只标的失败, 已软跳过 (首个错误: %s)",
+                    stats["failures"], total, stats["first_error"],
+                )
         chunks = [df for df in parts if not df.is_empty()]
         return (
             pl.concat(chunks, how="diagonal_relaxed")
@@ -247,11 +558,15 @@ class SinaProvider:
     def get_intraday_batch(
         self, symbols: list[str], count: int = 300, asset_type: str = "stock",
     ) -> pl.DataFrame:
-        """全量分钟修复轮: 当日窗口逐标的拉取, 只保留今日 1m 行。
+        """全量分钟修复轮: 当日窗口并发拉取, 只保留今日 1m 行。
 
-        上游无批量端点, 全市场一轮 = 标的数 次请求(含 0.08s 节流, 实测全市场
-        约 5500 只一轮 14-20 分钟量级), 由 minute_refresh 以修复轮节奏调度。
-        单标的失败软跳过(logger.debug), 整轮失败按空轮返回空 DataFrame。
+        上游无批量端点, 全市场一轮 = 标的数 次请求。v0.3.100 起改为有界线程池
+        并发 (8 路, 每路 0.05s 节流): 5897 只实测一轮 ~90s, 而单线程版本是
+        ~19 分钟 —— 后者会让 minute_refresh 的修复轮永远跑不完、覆盖持续滞后,
+        分钟分区只剩零星快照 (2026-12-09 实测一天只落 14 轮, 09:30-13:00 全缺)。
+
+        httpx.Client 线程安全 (见 client.py), 多 worker 共享同一 client 即可。
+        单标的失败软跳过(logger.debug)并计数, 不打断整轮; 全轮失败返回空帧。
         """
         if not symbols or asset_type not in _SUPPORTED_ASSET_TYPES:
             return pl.DataFrame(schema=_MINUTE_SCHEMA)
@@ -260,27 +575,52 @@ class SinaProvider:
         # 当日 238 根 + count 余量(尾部会带前一日), 封顶上游上限
         fetch = max(_BARS_PER_DAY, min(int(count or 0), MAX_DATALEN - _BARS_PER_DAY))
         datalen = max(1, min(fetch + _BARS_PER_DAY, MAX_DATALEN))
+
+        lock = threading.Lock()
+        stats = {"failures": 0, "first_error": "", "done": 0, "rows": 0}
         out: list[pl.DataFrame] = []
-        failures = 0
-        first_error = ""
-        for symbol in symbols:
+
+        def _one(symbol: str) -> pl.DataFrame | None:
             try:
                 bars = client.minute_bars(symbol, scale=1, datalen=datalen)
             except SinaError as e:
-                failures += 1
-                first_error = first_error or str(e)
+                with lock:
+                    stats["failures"] += 1
+                    if not stats["first_error"]:
+                        stats["first_error"] = str(e)
                 logger.debug("sina 修复轮 %s 拉取失败: %s", symbol, e)
-                time.sleep(_MINUTE_INTERVAL_S)
-                continue
+                return None
+            finally:
+                time.sleep(_MINUTE_INTERVAL_PER_WORKER_S)
             rows = _minute_rows(symbol, bars, today_only=today)
-            if rows:
-                out.append(pl.DataFrame(rows, schema=_MINUTE_SCHEMA))
-            time.sleep(_MINUTE_INTERVAL_S)
-        if failures:
+            with lock:
+                stats["done"] += 1
+                stats["rows"] += len(rows)
+            return pl.DataFrame(rows, schema=_MINUTE_SCHEMA) if rows else None
+
+        if len(symbols) == 1:
+            frame = _one(symbols[0])
+            if frame is not None:
+                out.append(frame)
+        else:
+            with ThreadPoolExecutor(
+                max_workers=min(_SINA_FETCH_WORKERS, len(symbols)),
+                thread_name_prefix="sina-minute",
+            ) as pool:
+                for frame in pool.map(_one, symbols):
+                    if frame is not None:
+                        out.append(frame)
+
+        if stats["failures"]:
             logger.warning(
                 "sina 修复轮: %d/%d 只标的失败 (首个错误: %s)",
-                failures, len(symbols), first_error,
+                stats["failures"], len(symbols), stats["first_error"],
             )
+        logger.info(
+            "sina 修复轮完成: %d/%d 只标的, %d 行, %d 并发",
+            stats["done"], len(symbols), stats["rows"],
+            min(_SINA_FETCH_WORKERS, len(symbols)),
+        )
         return (
             pl.concat(out, how="diagonal_relaxed")
             if out else pl.DataFrame(schema=_MINUTE_SCHEMA)
@@ -306,6 +646,16 @@ class SinaProvider:
                         row[k] = v.isoformat()
             return {"provider": self.name, "dataset": dataset, "rows": df.height,
                     "columns": df.columns, "preview": head}
+        if dataset == "realtime":
+            records = self.get_realtime_indices(["600000.SH", "000001.SZ"])
+            rows = records or []
+            return {
+                "provider": self.name,
+                "dataset": dataset,
+                "rows": len(rows),
+                "columns": list(_REALTIME_FIELDS),
+                "preview": rows[:5],
+            }
         return {"provider": self.name, "dataset": dataset, "rows": 0,
                 "error": f"sina 插件未接入 {dataset} 数据集(自动回退 TickFlow)"}
 

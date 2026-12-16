@@ -32,7 +32,9 @@ def plan_daily_repair(issues) -> list[DailyRepairTarget]:
 
     grouped = {}
     for issue in issues:
-        if issue.kind in {"unconfirmed", "recompute"}:
+        # sparse = 标的覆盖不全, 要整体回拉, 不能按「接管当日全部符号」改写
+        # (replace_daily_rows 要求 symbols == received | removals, 补齐天然不满足)。
+        if issue.kind in {"unconfirmed", "recompute", "sparse"}:
             continue
         key = TABLE_FAMILY[issue.table], issue.day
         symbols = set(issue.symbols) if issue.symbols else None
@@ -40,6 +42,42 @@ def plan_daily_repair(issues) -> list[DailyRepairTarget]:
         grouped[key] = previous | symbols if previous is not None and symbols is not None else None
     return [DailyRepairTarget(asset, day, tuple(sorted(symbols)) if symbols is not None else None)
             for (asset, day), symbols in sorted(grouped.items())]
+
+
+def plan_sparse_backfill(issues) -> dict[str, set[date]]:
+    """sparse 异常 → 每类资产要整体回拉的日期集合 (按族聚合, 取最早日为起点)。"""
+    from app.services.data_integrity import TABLE_FAMILY
+
+    grouped: dict[str, set[date]] = {}
+    for issue in issues:
+        if issue.kind != "sparse":
+            continue
+        grouped.setdefault(TABLE_FAMILY[issue.table], set()).add(issue.day)
+    return grouped
+
+
+def _canonical_symbol_map(data_dir, symbols, required) -> dict[str, str]:
+    """裸代码 → 带后缀写法 (只在该代码有唯一带后缀写法时映射)。
+
+    与 `kline_sync._normalize_bare_symbols` 同口径: 唯一匹配才补, 多义时保持原样。
+    维表不可用时退回「本次修补涉及的符号集合」, 仍拿不到唯一写法就不映射。
+    """
+    from app.services import kline_sync
+
+    index = kline_sync._instruments_symbol_index(data_dir) or {}
+    candidates: dict[str, set[str]] = {}
+    for symbol in list(symbols) + sorted(required):
+        if not symbol or "." in symbol:
+            continue
+        forms = {m for m in index.get(symbol, []) if "." in m}
+        if forms:
+            candidates.setdefault(symbol, set()).update(forms)
+    universe = {s for s in list(symbols) + sorted(required) if s and "." in s}
+    for symbol in {s for s in list(symbols) + sorted(required) if s and "." not in s}:
+        forms = {u for u in universe if u.partition(".")[0] == symbol}
+        if len(forms) == 1:
+            candidates.setdefault(symbol, set()).update(forms)
+    return {code: next(iter(forms)) for code, forms in candidates.items() if len(forms) == 1}
 
 
 def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progress=None) -> dict:
@@ -58,6 +96,8 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
     targets = plan_daily_repair(issues)
     staging = root / ".daily_repair_staging" / backup_dir.name
     removals = {}
+    #: target → (本次接管的规范符号, 这些符号的裸代码)。写回阶段用。
+    plans: dict[DailyRepairTarget, tuple[list[str], list[str]]] = {}
 
     def emit(stage, pct, message, *, stage_pct=0):
         if on_progress:
@@ -72,8 +112,22 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
                 symbols, required = repo.daily_repair_universe(target.asset_type, target.day)
             else:
                 symbols, required = list(target.symbols), set(target.symbols)
+            # 裸码/带后缀在分区里可能并存 (index_daily_free 写裸码, TickFlow 写带后缀),
+            # 取数请求与写回统一成维表写法, 否则 required 与 frame 口径打架 (v0.3.93)。
+            canonical = _canonical_symbol_map(root, symbols, required)
+            request_symbols: list[str] = []
+            requested = set()
+            for symbol in symbols:
+                full = canonical.get(symbol, symbol)
+                if full not in requested:
+                    requested.add(full)
+                    request_symbols.append(full)
+            required_forms = {canonical.get(symbol, symbol) for symbol in required}
+            # required 为空 = 分区不可读/无法定位股票 (整日损坏), 这时不能按 required
+            # 过滤, 否则所有返回帧都被滤掉, 又退化成「数据源未返回」。
+            accept_forms = sorted(required_forms) or sorted(requested)
             emit("sync_daily", int(45 * i / max(len(targets), 1)),
-                 f"获取 {target.day} {label}日K ({len(symbols)} 只)")
+                 f"获取 {target.day} {label}日K ({len(request_symbols)} 只)")
 
             def progress(cur, total, *args, target_day=target.day, target_index=i):
                 emit("sync_daily", int(45 * target_index / max(len(targets), 1)),
@@ -81,7 +135,7 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
 
             frames = []
             for incoming in kline_sync.iter_daily_frames(
-                symbols, capset, start_time=datetime.combine(target.day, datetime.min.time(), tzinfo=CN_TZ),
+                request_symbols, capset, start_time=datetime.combine(target.day, datetime.min.time(), tzinfo=CN_TZ),
                 end_time=datetime.combine(target.day, datetime.max.time(), tzinfo=CN_TZ), asset_type=target.asset_type,
                 on_chunk_done=progress,
             ):
@@ -90,14 +144,18 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
                 if not {"symbol", "date"}.issubset(incoming.columns):
                     raise ValueError("数据源返回的日K缺少股票或日期字段")
                 incoming = incoming.with_columns(pl.col("date").cast(pl.Date, strict=False), pl.col("symbol").cast(pl.String))
-                incoming = incoming.filter((pl.col("date") == target.day) & pl.col("symbol").is_in(symbols))
+                if canonical:
+                    incoming = incoming.with_columns(
+                        pl.col("symbol").replace_strict(canonical, default=pl.col("symbol")).alias("symbol"))
+                incoming = incoming.filter(
+                    (pl.col("date") == target.day) & pl.col("symbol").is_in(accept_forms))
                 if not incoming.is_empty():
                     if not data_integrity.invalid_daily_rows(incoming, target.day).is_empty():
                         raise ValueError(f"数据源返回的 {target.day} 日K仍异常, 未写入正式数据")
                     frames.append(incoming)
             frame = (pl.concat(frames, how="diagonal_relaxed").unique(subset=["symbol", "date"], keep="last")
                      if frames else pl.DataFrame(schema={"symbol": pl.String, "date": pl.Date}))
-            missing = required - set(frame["symbol"].to_list())
+            missing = required_forms - set(frame["symbol"].to_list())
             confirmed = repo.daily_repair_nontrading_symbols(target.asset_type, target.day, sorted(missing))
             unresolved = missing - confirmed
             if unresolved or (frame.is_empty() and not confirmed):
@@ -107,6 +165,10 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
                                      "且无法确认原记录为非交易记录。请核对日K数据源的历史覆盖和权限, 原数据保持不变")
                 raise ValueError(f"{target.day} 缺少修补股票: {codes}, 原数据保持不变")
             removals[target] = sorted(confirmed)
+            # 写回时按**裸代码**接管: 同一只 ETF 可能同时存在 `510300` 与
+            # `510300.SH` 两行, 只按符号精确过滤会留下另一种写法的旧行。
+            codes = sorted({form.partition(".")[0] for form in required if form})
+            plans[target] = (sorted(required_forms), codes)
             part = staging / daily_dirname(target.asset_type) / f"date={target.day}"
             part.mkdir(parents=True, exist_ok=True)
             frame.write_parquet(part / "part.parquet")
@@ -117,10 +179,14 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
             emit("sync_daily", 45 + int(10 * i / max(len(targets), 1)), f"写入已校验的 {target.day} 修补日K")
             table = daily_dirname(target.asset_type)
             frame = pl.read_parquet(staging / table / f"date={target.day}/part.parquet")
+            # symbols 也必须是写回后的口径: received | removals == required_forms,
+            # 传原始的裸码会让仓库判成「修补日K超出目标股票范围」。
+            write_symbols = plans[target][0] if target.symbols is not None else None
             repo.replace_daily_rows(target.asset_type, target.day, frame,
-                                    symbols=list(target.symbols) if target.symbols is not None else None,
+                                    symbols=write_symbols,
                                     backup_dir=backup_dir / table / f"date={target.day}",
-                                    remove_symbols=removals[target])
+                                    remove_symbols=removals[target],
+                                    symbol_codes=plans.get(target, (None, None))[1])
             if removals[target]:
                 emit("sync_daily", 55, f"已备份并清理 {target.day} 的非交易遗留记录 ({len(removals[target])} 只)")
             remaining = data_integrity.inspect_daily_partition(root, table, target.day)
@@ -160,11 +226,70 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
 
         _refresh_repair_dependents(repo, entries, assets, emit)
         for asset in assets:
-            day = min(date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == asset)
+            # v0.3.90 (用户 m52225): 原来这里直接 min(entries...)，当 daily_health 里
+            # 没有该类资产的待算条目时（健康状态被清空/刚重建）会
+            # `ValueError: min() iterable argument is empty`，修好的日K反而写不进完成标记。
+            # 用本次实际处理的最早日期兜底。
+            days_of_asset = [date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == asset]
+            day = min(days_of_asset) if days_of_asset else min(handled_days[asset])
             daily_health.complete(root, asset, start=day, symbols=None, days=handled_days[asset])
         return {"repaired_partitions": len(targets)}
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+def backfill_sparse_partitions(repo, capset, issues, *, on_progress=None) -> dict:
+    """稀疏分区整体回拉: 从最早稀疏日起按全量标的重拉该类日K。
+
+    `sparse` 的病因是「这一天只写到了个别标的」(典型: 免费择时源只写 1 只),
+    修复语义是补齐其余标的。因此必须走全量同步 (`sync_and_persist_*_daily`),
+    不能按当日实际出现的符号做精准替换 —— `replace_daily_rows` 要求
+    `symbols == received | removals`, 补齐场景天然不满足。
+    """
+    from app.services import daily_health, data_integrity, index_sync
+    from app.tickflow.repository import daily_dirname
+
+    root = Path(repo.store.data_dir)
+    grouped = plan_sparse_backfill(issues)
+    if not grouped:
+        return {"sparse_assets": 0, "sparse_days": 0}
+
+    def emit(stage, pct, message, *, stage_pct=0):
+        if on_progress:
+            on_progress(stage, pct, message, stage_pct=stage_pct)
+
+    today = cn_today()
+    handled_days: dict[str, set[date]] = {}
+    for i, (asset, days) in enumerate(sorted(grouped.items())):
+        start = min(days)
+        label = daily_health.ASSET_LABELS[asset]
+        emit("sync_daily", int(45 * i / max(len(grouped), 1)),
+             f"补齐{label} {start} 起的标的覆盖 ({len(days)} 个稀疏日)")
+        start_dt = datetime.combine(start, datetime.min.time(), tzinfo=CN_TZ)
+        end_dt = datetime.combine(today, datetime.max.time(), tzinfo=CN_TZ)
+        if asset == "etf":
+            index_sync.sync_and_persist_etf_daily(repo, capset, start_date=start_dt, end_date=end_dt)
+        elif asset == "index":
+            index_sync.sync_and_persist_index_daily(repo, capset, start_date=start_dt, end_date=end_dt)
+        else:
+            logger.warning("sparse backfill: 未支持的资产族 %s, 跳过 %s", asset, sorted(days))
+            continue
+        table = daily_dirname(asset)
+        remaining = [d for d in sorted(days)
+                     if data_integrity.inspect_daily_partition(root, table, d) is not None]
+        handled_days[asset] = set(days) - set(remaining)
+        # 只清掉本资产、本批稀疏日的待修状态。不用 record_scan: 它按日期区间把
+        # 每条目的 needs_raw 置 False, 会把同一区间里其它还没修好的异常一起「确认」掉。
+        if handled_days[asset]:
+            daily_health.complete(root, asset, start=start, symbols=None, days=handled_days[asset])
+        repo.refresh_view(table, str(root / table / "**/*.parquet"))
+        if remaining:
+            logger.warning(
+                "sparse backfill: %s 仍有 %d 个稀疏日未补齐 (%s), 数据源可能未覆盖这些标的",
+                label, len(remaining), "、".join(d.isoformat() for d in remaining[:10]),
+            )
+    return {"sparse_assets": len(handled_days),
+            "sparse_days": sum(len(d) for d in handled_days.values())}
 
 
 def _refresh_repair_dependents(repo, entries: list[dict], assets: set[str], emit) -> None:

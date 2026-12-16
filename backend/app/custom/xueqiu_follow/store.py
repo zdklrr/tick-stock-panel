@@ -23,11 +23,15 @@ logger = logging.getLogger(__name__)
 _DIR_NAME = "xueqiu_follow"
 _ID_SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 
+#: 轮询间隔的硬边界 (秒)。v0.3.83 把下限从 60 降到 10 —— 详见 `_clamp_interval`。
+MIN_INTERVAL_SECONDS = 10
+MAX_INTERVAL_SECONDS = 86400
+
 DEFAULT_CONFIG: dict = {
     "enabled": False,           # 总开关: 关掉后完全不轮询
     "dry_run": True,            # 演练: 只算不下单 (默认开, 与实盘扩展一致)
-    "interval_seconds": 600,    # 轮询间隔, 最小 60 (默认 10 分钟: 雪球调仓是小时级事件,
-                                # 10 分钟足够及时, 又能把请求量压到 1/2)
+    "interval_seconds": 600,    # 轮询间隔, 最小 10 (默认 10 分钟: 雪球调仓是小时级事件;
+                                # 想贴紧实时价就调到 10~30 秒, 见 v0.3.83 说明)
     "cookie": "",               # 可选: 用户贴的雪球登录 cookie (匿名也能用)
     "max_targets": 10,
 }
@@ -112,15 +116,24 @@ def sanitize_id(text: str) -> str:
 
 
 def _clamp_interval(value) -> int:
-    """轮询间隔夹到 [60, 86400] 秒。
+    """轮询间隔夹到 [10, 86400] 秒。
 
-    下限 60 是因为雪球接口对高频访问会返回 WAF 挑战页; 上限 1 天是因为
-    跟单要「当天及时」, 再长就失去意义了。非法值退回默认 600 (10 分钟)。
+    v0.3.83 (用户 m46478 / m46516): 用户要求「本机与 NAS 各自独立跑, 但两边
+    跟出来的收益不能差这么多」, 并明确**成交价必须用实时价、不给改用雪球调仓价**,
+    方向是「把读取频率加快一点」。原来的下限 60 秒是 0.3.67 为躲雪球 WAF 设的,
+    现在降到 10 秒 —— 防风控的责任下移到两处更精确的位置:
+
+      1. `client._get()` 的全局最小请求间隔 (`_MIN_REQ_GAP`), 保证任何一轮
+         刷了多少目标, 相邻请求之间都不会挤在一起;
+      2. `routes.XueqiuFollowService.loop()` 的连续失败自适应退避 —— 真被
+         风控/连不上时自动把间隔翻倍拉开, 恢复后自动回到配置值。
+
+    上限 1 天是因为跟单要「当天及时」, 再长就失去意义了。非法值退回默认 600。
     """
     try:
-        return max(60, min(86400, int(value)))
+        return max(MIN_INTERVAL_SECONDS, min(MAX_INTERVAL_SECONDS, int(value)))
     except (TypeError, ValueError):
-        return 600
+        return int(DEFAULT_CONFIG["interval_seconds"])
 
 
 def load_config(data_dir: Path | str) -> dict:

@@ -114,7 +114,9 @@ def test_custom_targeted_quotes_follow_asset_route_without_duplicate_stock_fetch
 def test_partial_quotes_merge_both_raw_and_enriched_instead_of_replacing(market, monkeypatch):
     service, _, _ = market
     # Exercise the real publication path, isolated from the market worker.
-    del service._process_full_market_records
+    # 显式调用类方法绕过 fixture 打在实例上的 mock, 避免 teardown 撤销时
+    # 找不到已被 del 的实例属性而报 AttributeError。
+    publish = quote_service.QuoteService._process_full_market_records
     repo = service._repo
     writes = []
     repo.merge_live_daily_asset = lambda asset, frame: writes.append(("raw", asset))
@@ -126,7 +128,7 @@ def test_partial_quotes_merge_both_raw_and_enriched_instead_of_replacing(market,
     monkeypatch.setattr(quote_service, "_persist_last_fetch", lambda *a: None)
     rows = [{"symbol": s, "last_price": 10., "open": 10., "high": 11., "low": 9., "volume": 100.}
             for s in ["600519.SH", "159558.SZ"]]
-    service._process_full_market_records(rows, t0=0., now_ts=0., partial_assets={"stock", "etf"})
+    publish(service, rows, t0=0., now_ts=0., partial_assets={"stock", "etf"})
     assert writes == [("raw", "stock"), ("raw", "etf"), ("enriched", "stock", True), ("enriched", "etf", True)]
 
 
@@ -177,7 +179,9 @@ def test_bad_extra_symbol_does_not_block_core_index_refresh(market):
 
 def test_unavailable_custom_realtime_source_never_falls_back(market, monkeypatch):
     service, quotes, captured = market
-    monkeypatch.setattr(preferences, "load", lambda: {"realtime_data_provider": "removed-source"})
+    # 必须 patch getter 本身: fixture 把 get_realtime_data_provider patch 成 tickflow,
+    # 只 patch load 无法改变 resolver 读到的主源, 会误走 tickflow 分支回退。
+    monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: "removed-source")
     monkeypatch.setattr("app.data_providers.custom.provider_has_dataset", lambda *a: False)
     service._fetch_full_market_quotes()
     quotes.get.assert_not_called()

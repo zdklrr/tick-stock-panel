@@ -4,7 +4,9 @@
 然后可以看到这个票总的盈亏，以及今日的盈亏，就跟同花顺手机界面显示的那种」。
 
 口径要点:
-  - 只列「今天卖光」的标的; 还有持仓的不算 (那些在持仓表里)。
+  - 今天有卖出的标的都列出来; 当天卖光或部分卖出都算 (v0.3.105 用户 m12552:
+    部分卖出的也要进卡片, 否则卡片合计和账户 day_pnl 对不上), 剩余持仓由
+    still_held/remaining_qty 标明。
   - 每行同时给两个盈亏: pnl = 这趟总盈亏 (卖出净额 - 买入成本, 含费用);
     day_pnl = 今日盈亏 (卖出净额 - 昨收×股数), 当天买当天卖的基准用买入价。
 """
@@ -102,14 +104,42 @@ def test_closed_today_reports_both_pnl(env):
     assert r["name"] == "测试股"
 
 
-def test_closed_today_excludes_still_held(env):
-    """还有持仓的标的不能出现在「已清仓」里 (它在持仓表)。"""
+def test_closed_today_includes_partially_held(env):
+    """v0.3.105 (用户 m12552): 部分卖出也要列进「今日已清仓」卡片。
+
+    还有剩余持仓的标的不消失 (持仓表里也有它), 但今日已卖出的那部分已实现
+    盈亏必须能看到, 否则卡片合计与账户级 day_pnl 对不上。
+    剩余持仓的浮动盈亏在持仓表里, 这里只统计已卖出部分。
+    """
     data_dir = env
     _append(data_dir,
             _fill(D_PREV, SYM, "buy", 1000, 10.0, fee=5.0),
             _fill(D_TODAY, SYM, "sell", 400, 12.5, fee=2.0, seq=1))
 
-    assert paper.closed_today(data_dir) == []
+    rows = paper.closed_today(data_dir)
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["symbol"] == SYM
+    assert r["qty"] == 400                 # 今日只卖了 400 股
+    assert r["still_held"] is True
+    assert r["remaining_qty"] == 600
+    # 已实现部分: 这趟 = 400*(12.5 - 2/400) - 400*(10 + 5/1000) = 4998 - 4002
+    assert r["pnl"] == pytest.approx(996.0, abs=0.01)
+    # 今日盈亏 = 卖出净额 - 昨收*400 = 4998 - 4000
+    assert r["day_pnl"] == pytest.approx(998.0, abs=0.01)
+
+
+def test_closed_today_fully_sold_marks_not_held(env):
+    """卖光时 still_held False / remaining_qty 0, 与旧行为一致。"""
+    data_dir = env
+    _append(data_dir,
+            _fill(D_PREV, SYM, "buy", 1000, 10.0, fee=5.0),
+            _fill(D_TODAY, SYM, "sell", 1000, 12.5, fee=6.0, seq=1))
+
+    rows = paper.closed_today(data_dir)
+    assert len(rows) == 1
+    assert rows[0]["still_held"] is False
+    assert rows[0]["remaining_qty"] == 0
 
 
 def test_closed_today_intraday_buy_sell_uses_cost_basis(env):

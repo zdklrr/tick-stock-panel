@@ -158,6 +158,33 @@ def test_trend_timing_prefers_etf_when_present(tmp_path):
     assert snap["close"] < 10  # 用的是 ETF 价格, 不是指数点位
 
 
+def test_trend_timing_picks_freshest_candidate_when_bare_code_is_stale(tmp_path):
+    """v0.3.104 (用户 m11196): 历史裸码 510300 停在旧日期时, 必须用最新的 510300.SH。
+
+    NAS 现场: kline_etf_daily 里裸码 510300 有 344 根但只到 12-07, 而 510300.SH 有
+    486 根到 12-15。两者都 >= MIN_BARS, 旧实现「第一个够根数就返回」会命中裸码,
+    择时严重滞后并压着模拟盘仓位系数。
+    """
+    # 裸码: 120 根, 起点早, 最后一天 2026-05-01 + 119 天 = 2026-08-28
+    _write_klines(tmp_path, "kline_etf_daily", "510300", _ramp(120, 3.0, 0.01),
+                  start=date(2026, 5, 1))
+    # 带后缀: 120 根, 起点晚 100 天 → 最后一天显著更新
+    _write_klines(tmp_path, "kline_etf_daily", "510300.SH", _ramp(120, 4.0, 0.01),
+                  start=date(2026, 8, 9))
+    snap = mt.trend_timing(tmp_path)
+    assert snap["symbol"] == "510300"
+    assert snap["as_of"] == "2026-12-06"
+    assert snap["close"] > 4.0  # 用的是 510300.SH 那一串, 不是裸码的 3.x
+
+
+def test_trend_timing_falls_back_to_old_candidate_only_when_all_stale(tmp_path):
+    """所有候选都不够 MIN_BARS 时仍按根数最多返回 (不因新逻辑丢数据)。"""
+    _write_klines(tmp_path, "kline_etf_daily", "510300", _ramp(30, 3.0, 0.01))
+    snap = mt.trend_timing(tmp_path)
+    assert snap["ok"] is False
+    assert snap["bars"] == 30
+
+
 def test_trend_timing_missing_local_data_degrades_to_unknown(tmp_path):
     """本地完全没日K → ok=False/unknown, 系数 0.5, 不抛异常、不联网。"""
     snap = mt.trend_timing(tmp_path)

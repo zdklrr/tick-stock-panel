@@ -31,13 +31,33 @@ import polars as pl
 
 logger = logging.getLogger(__name__)
 
+#: 腾讯日K (v0.3.95): 换成 newfqkline —— 免费、无 key、**行内带真实成交额**。
+#:
+#: 旧 `kline/kline` 接口每行只有 6 个字段 (date, open, close, high, low, volume),
+#: 拿不到成交额, 于是 `to_kline_frame` 只能写死 `amount=0.0` —— 这就是本地 ETF /
+#: 指数日K「amount 全 0」的根, 只有 TickFlow 写进去的那几天有真实值。
+#: 新接口同一行是
+#: `[date, open, close, high, low, volume(手), {}, 换手率%, 成交额(万元), ...]`,
+#: 第 9 个字段即成交额, 单位万元 (实测 510300 @2026-12-04 = 1589223.58 万元
+#: = 1.5892e10 元, 与 TickFlow 权威值 15892235848.0 完全一致)。
+#: 同一接口还支持更多根数: bars=2000 → 2000 根 (2018-09-05 起), 旧的同样参数只给 1001 根。
+#: `param` 末位留空 = 不复权 (节点键 `day`); `qfq` → `qfqday`; `hfq` → `hfqday`。
+#: 不复权口径与 TickFlow `adjust="none"` 一致, 复权价会随除权漂移, 不能混用。
 _TENCENT_KLINE_URL = (
+    "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+    "?param={ts},day,,,{bars},"
+)
+
+#: 旧接口: 只在 newfqkline 不可用时兜底 (无成交额, 根数上限 1001)。
+_TENCENT_LEGACY_URL = (
     "https://web.ifzq.gtimg.cn/appstock/app/kline/kline"
     "?param={ts},day,,,{bars},"
 )
 _USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 _TIMEOUT = 10.0
-_BARS = 320
+#: 择时回补要多少根日K。v0.3.95 从 320 提到 800 —— newfqkline 给 2000 根只要
+#: 0.29s/198KB, 320 根反而只剩一年出头, MA60 之外看不到中期趋势。
+_BARS = 800
 #: 同一标的回补成功后的静默期 (秒), 避免频繁读取时反复打腾讯接口
 _REFETCH_COOLDOWN = 30 * 60
 
@@ -64,10 +84,13 @@ _FETCH_BUDGET = 6.0
 _MAX_WRITE_ROWS = 20
 
 #: trend_timing 候选标的: (本地 symbol 带后缀, 腾讯 ts 代码, 写哪张表)。
-#: 注意 ETF 用**无后缀** 510300 —— 与 market_timing.SYMBOL_CANDIDATES 的
-#: ETF 主候选一致 (那才是择时真正读的代码)。
+#: v0.3.93 (用户 m53723 续): ETF 改用**带后缀** `510300.SH`。
+#: 在此之前这里写裸码 `510300`, 于是同一只 ETF 在分区里出现两种写法:
+#: index_daily_free 写裸码、TickFlow/repair 写带后缀, 12-04 的修补因此
+#: `required` 里是裸码而 frame 里全是后缀 → `缺少修补股票: 510300`。
+#: `market_timing.SYMBOL_CANDIDATES` 两种写法都列了, 读侧不受影响。
 TIMING_TARGETS: tuple[tuple[str, str, str], ...] = (
-    ("510300", "sh510300", "etf"),
+    ("510300.SH", "sh510300", "etf"),
     ("000300.SH", "sh000300", "index"),
 )
 
@@ -117,44 +140,105 @@ def _normalize_suffix(symbol: str) -> str:
     return s.upper()
 
 
+def _fetch_rows(url: str, ts_symbol: str) -> list[list]:
+    """打一次腾讯日K接口, 取不复权节点 (`day`, 其次 `qfqday`); 失败返 []。"""
+    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+        payload = json.loads(resp.read())
+    node = (payload.get("data") or {}).get(ts_symbol) or {}
+    rows = node.get("day") or node.get("qfqday") or []
+    return rows if isinstance(rows, list) else []
+
+
 def fetch_tencent_daily(ts_symbol: str, bars: int = _BARS) -> list[list]:
-    """腾讯日K: 返回 [date, open, close, high, low, volume] 行数组; 失败返 []."""
-    url = _TENCENT_KLINE_URL.format(ts=ts_symbol, bars=bars)
+    """腾讯日K原始行; 失败返 []。
+
+    v0.3.95: 主源换成 `newfqkline`(带成交额), 失败再退回旧 `kline/kline`(无成交额)。
+    两条链的列序完全一致 (`[date, open, close, high, low, volume, ...]`), 只是新链
+    在第 9 位多给成交额 —— 调用方按长度自适应, 拿不到也不影响价格与成交量。
+
+    永不抛: 免费兜底链任何一环失败都只告警。
+    """
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
-            payload = json.loads(resp.read())
-        node = (payload.get("data") or {}).get(ts_symbol) or {}
-        rows = node.get("day") or node.get("qfqday") or []
-        return rows if isinstance(rows, list) else []
+        rows = _fetch_rows(_TENCENT_KLINE_URL.format(ts=ts_symbol, bars=bars), ts_symbol)
+        if rows:
+            return rows
+        logger.warning("tencent newfqkline 空结果 (%s, bars=%d), 退回旧接口", ts_symbol, bars)
     except Exception as e:  # noqa: BLE001 — 兜底链永不抛
+        logger.warning("tencent newfqkline fetch failed (%s): %s, 退回旧接口", ts_symbol, e)
+    try:
+        return _fetch_rows(_TENCENT_LEGACY_URL.format(ts=ts_symbol, bars=bars), ts_symbol)
+    except Exception as e:  # noqa: BLE001
         logger.warning("tencent kline fetch failed (%s): %s", ts_symbol, e)
         return []
 
 
+def _post_close_ms(day: date) -> int:
+    """把某一交易日的「收盘定型」时刻转成毫秒时间戳 (北京墙钟)。"""
+    from app.market_time import CN_TZ
+    from app.services.data_integrity import CLOSE_CUTOFF
+
+    return int(datetime.combine(day, CLOSE_CUTOFF, tzinfo=CN_TZ).timestamp() * 1000)
+
+
 def to_kline_frame(rows: list[list], symbol: str) -> pl.DataFrame:
-    """腾讯 day 行 → 内部日K契约 frame (列序 date,open,close,high,low,volume)。"""
+    """腾讯 day 行 → 内部日K契约 frame (列序 date,open,close,high,low,volume)。
+
+    v0.3.90 (用户 m52225): **quote_ts 必须逐行给出, 而且历史日要落在收盘线之后**。
+
+    原实现给所有行写同一个 `int(time.time() * 1000)`, 于是每个分区都带上「抓取时刻」
+    这一天/这一刻, 造成两种相反的坏结果:
+
+    1. 历史日在收盘线之前抓过 (如 14:58 / 15:03) → `data_integrity._is_snapshot`
+       判它是**盘中快照**, 而 `repair_daily` 又修不好 (见 repair_daily 那次符号
+       后缀修复), 于是盘后管道每次都在 sync_daily/repair 阶段被打死 —— 整条管道
+       (ETF 全量 / enriched 定版 / 情绪周期 / 模拟盘结算) 一次都不执行。
+       本机与 NAS 上 2026-11-30 / 12-01 / 12-02 三个 ETF 分区就是这样被判坏的。
+    2. 反过来说, 若同一时刻写历史行, 「抓取时刻」也不是它的真实成交时刻, 语义本身
+       就不对。
+
+    现在按行判: 早于今天的交易日 → 该日 `CLOSE_CUTOFF` (收盘定型线) 之后;
+    当天 → 真实抓取时刻 (盘中抓的就是盘中, 收盘后重取一次才定型, 与
+    `_is_settle_refetch_needed` 的定型重取配合)。
+
+    v0.3.95 (用户 m01850): **成交额不再写死 0**。`newfqkline` 的行第 9 位是成交额,
+    单位**万元**, 这里 ×1e4 折成元后写入 `amount` —— 与 TickFlow 的权威口径一致
+    (510300 @2026-12-04: 1589223.58 万元 → 1.5892e10 元, TickFlow 为 15892235848.0)。
+    旧 `kline/kline` 行只有 6 列没有该字段, 那时仍退回 0.0。
+    """
+    from app.market_time import cn_today
+
+    today = cn_today()
+    now_ms = int(time.time() * 1000)
     recs: list[dict] = []
     for r in rows:
         try:
             d = str(r[0])
             o, c, h, low = float(r[1]), float(r[2]), float(r[3]), float(r[4])
             vol = float(r[5]) if len(r) > 5 else 0.0
+            # newfqkline 行: [date, open, close, high, low, volume(手), {},
+            #                换手率%, 成交额(万元), ...]；旧接口只有前 6 列。
+            amount = float(r[8]) * 1e4 if len(r) > 8 else 0.0
+            day = datetime.strptime(d, "%Y-%m-%d").date()
         except (ValueError, TypeError, IndexError):
             continue
         if c <= 0:
             continue
+        if not amount > 0.0:  # 缺字段 / 0 / NaN → 保持 0.0 旧语义
+            amount = 0.0
+        # v0.3.84 已改成毫秒口径 (原来是秒, 折算成 1970 年, 既不判快照也不算权威)。
+        ts = _post_close_ms(day) if day < today else now_ms
         recs.append(
             {
                 "symbol": symbol,
-                "date": datetime.strptime(d, "%Y-%m-%d").date(),
+                "date": day,
                 "open": o,
                 "high": h,
                 "low": low,
                 "close": c,
                 "volume": vol,
-                "amount": 0.0,
-                "quote_ts": int(time.time()),
+                "amount": amount,
+                "quote_ts": ts,
             }
         )
     if not recs:
@@ -230,21 +314,77 @@ def _should_refetch(as_of: str | None, symbol: str, *, force: bool) -> bool:
     return behind or intraday
 
 
-def _local_dates(data_dir, table: str, symbol: str) -> set[date]:
-    """本地该标的已有哪些交易日 (读 date+symbol 两列的惰性扫描)。
+def _target_as_of(data_dir, symbol: str, table: str) -> str | None:
+    """该标的**自己**在本地的最后一根日K日期。
 
-    回补只写「本地缺的交易日」—— v0.3.44 每次把腾讯返回的 320 根全部
-    merge-upsert, 一次要 320 次 parquet 读写 (NAS 上约 4 分钟), 请求路径被拖死。
+    v0.3.90 (用户 m52225): 原来内层用 `trend_timing()` 重读来判断「这个标的还落后吗」,
+    但 `trend_timing` 只认 `SYMBOL_CANDIDATES` 里第一个够根数的代码 —— 510300 补齐后
+    快照就新鲜了, 于是 000300.SH 那一路永远被判「不用取」, 指数日K再也不回补。
+    每个标的必须按**自己的表**读自己的最后一根。
     """
+    days = _local_dates(data_dir, table, symbol)
+    return max(days).isoformat() if days else None
+
+
+def _clear_snapshot_state(data_dir, symbol: str, kind: str, written: pl.DataFrame) -> None:
+    """把这条标的**已经定型**的日期从「待修补」状态里清掉 (v0.3.92, 用户 m53723)。
+
+    现场: NAS 上 `daily_integrity_state.json` 长期挂着一条
+    `etf / 2026-12-03 / 510300 / snapshot`, 于是 `/api/overview/market`、
+    情绪周期、模拟盘都一直提示「ETF 日K在 2026-12-03 有未完成修补或重算」,
+    而实际上那根K 早就被这里用腾讯收盘价写对了 —— 只是**没人来撤销那个标记**,
+    要用户手动去「数据→自检/修补」跑一遍才会消失。
+
+    修法: 每次成功写入后, 对写入涉及且 `quote_ts >= 收盘定型线` 的日期调
+    `daily_health.complete(...)`, 让状态自己跟上。写入的若是盘中快照
+    (今天还没收盘), 则不动状态 —— 那种情况下"未定型"是事实, 必须保留提示。
+    """
+    if written is None or written.is_empty():
+        return
+    try:
+        from app.services import daily_health
+
+        asset_type = "etf" if kind == "etf" else "index"
+        # 逐行判「这条是不是收盘定型行」: quote_ts 缺列就当作定型(老数据),
+        # 否则必须 >= 该日收盘定型线。
+        settled: set[date] = set()
+        has_ts = "quote_ts" in written.columns
+        for row in written.select(["date", "quote_ts"] if has_ts else ["date"]).iter_rows(named=True):
+            d = row.get("date")
+            if not isinstance(d, date):
+                continue
+            if has_ts:
+                ts = row.get("quote_ts")
+                if ts is None or int(ts) < _post_close_ms(d):
+                    continue
+            settled.add(d)
+        if not settled:
+            return
+        daily_health.complete(
+            Path(data_dir), asset_type, start=min(settled), symbols=[symbol], days=settled,
+        )
+        logger.info("cleared integrity state %s/%s for %s",
+                    asset_type, sorted(str(d) for d in settled), symbol)
+    except Exception as e:  # noqa: BLE001 — 状态清理失败绝不影响回补
+        logger.warning("clear integrity state for %s failed: %s", symbol, e)
+
+
+def _symbol_code(symbol: str) -> str:
+    """`510300.SH` / `510300` 都归一成裸代码 `510300` (读侧容忍两种写法)。"""
+    return str(symbol).partition(".")[0]
+
+
+def _local_dates(data_dir, table: str, symbol: str) -> set[date]:
     base = Path(data_dir) / table
     if not base.exists():
         return set()
     try:
         from app.parquet import scan_daily_parquet
 
+        code = _symbol_code(symbol)
         df = (
             scan_daily_parquet((base / "**" / "*.parquet").as_posix())
-            .filter(pl.col("symbol") == symbol)
+            .filter(pl.col("symbol").cast(pl.String).str.split(".").list.first() == code)
             .select("date")
             .unique()
             .collect()
@@ -358,9 +498,9 @@ def ensure_timing_index_fresh(data_dir=None, *, force: bool = False, max_rows: i
                 busy.append(symbol)
                 continue
             try:
-                # 拿到占位后**重读一次**最新状态 (别的线程可能刚写进去)
-                current = trend_timing(data_dir, _heal=False)
-                cur_as_of = current.get("as_of") if isinstance(current, dict) else None
+                # v0.3.90: 按**该标的自己的**最后交易日判断, 不能用 trend_timing 的
+                # 共享快照 (它只跟主候选 510300, 会把 000300.SH 永久判成"不落后")。
+                cur_as_of = _target_as_of(data_dir, symbol, _TARGET_TABLE[kind])
                 cur_behind = _behind_expected(cur_as_of)
                 cur_intraday = _is_intraday_bar(cur_as_of)
                 if not force and not cur_behind and not cur_intraday:
@@ -416,6 +556,7 @@ def ensure_timing_index_fresh(data_dir=None, *, force: bool = False, max_rows: i
                 fetched[symbol] = to_write.height
                 # 写进去了 → as_of 前进 → 退避表清空
                 _pending_backoff.pop(symbol, None)
+                _clear_snapshot_state(data_dir, symbol, kind, to_write)
                 logger.info("free backfill %s via tencent: +%d rows", symbol, to_write.height)
             finally:
                 _release_symbol(symbol)

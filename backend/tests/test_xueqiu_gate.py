@@ -112,6 +112,9 @@ def test_gate_active_during_session(tmp_path, monkeypatch, hh, mm):
 
 # ---------------- poll_interval ----------------
 
+# v0.3.83: 下限 60 → 10 (用户 m46478 / m46516「本机和 nas 要独立, 把偏差修好」,
+# 方向是把读取频率加快)。防风控责任下移到 client 的全局请求节流 + 这里的自适应退避。
+
 
 def test_poll_interval_uses_store_clamp(tmp_path):
     svc = _svc(tmp_path)
@@ -120,4 +123,78 @@ def test_poll_interval_uses_store_clamp(tmp_path):
     from app.custom.xueqiu_follow import store
 
     store.save_config(tmp_path, {"interval_seconds": 5})
-    assert svc.poll_interval() == 60
+    assert svc.poll_interval() == store.MIN_INTERVAL_SECONDS
+
+
+def test_poll_interval_floor_is_ten_seconds(tmp_path):
+    from app.custom.xueqiu_follow import store
+
+    assert store.MIN_INTERVAL_SECONDS == 10
+    assert store._clamp_interval(1) == 10
+    assert store._clamp_interval(15) == 15
+    assert store._clamp_interval(999999) == 86400
+
+
+def test_poll_interval_backoff_grows_then_resets(tmp_path):
+    """连续出错时翻倍退避, 一轮成功立刻回到配置值 (v0.3.83)。"""
+    from app.custom.xueqiu_follow import store
+
+    svc = _svc(tmp_path)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    store.save_config(tmp_path, {"interval_seconds": 10})
+    assert svc.poll_interval() == 10
+    # 不传 backoff 时永远返回配置值 —— 界面展示「配置的间隔」用它
+    svc._fail_streak = 3
+    assert svc.poll_interval() == 10
+    assert svc.poll_interval(backoff=True) == 80  # 10 * 2^3
+    svc._fail_streak = 99  # 超过最大局数也不越界
+    assert svc.poll_interval(backoff=True) == routes._MAX_BACKOFF_INTERVAL
+    svc._fail_streak = 0
+    assert svc.poll_interval(backoff=True) == 10
+
+
+def test_tick_delay_aligns_to_interval_grid():
+    """`_tick_delay` 把下一轮对齐到整 interval 边界, 且不超过一个间隔 (v0.3.83)。"""
+    svc = routes.XueqiuFollowService.__new__(routes.XueqiuFollowService)
+    delay = svc._tick_delay(10)
+    assert 0 < delay <= 10
+    assert svc._tick_delay(0) == 0.0
+
+
+def test_cadence_exposed_in_status(tmp_path):
+    """status() 必须给出实际节奏: 配置值 / 退避后值 / 下限 / 上轮耗时 / 下次倒计时。"""
+    from app.custom.xueqiu_follow import store
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    store.save_config(tmp_path, {"interval_seconds": 15, "enabled": False})
+    svc = _svc(tmp_path)
+    cadence = svc.status()["cadence"]
+    assert cadence["configured_seconds"] == 15
+    assert cadence["effective_seconds"] == 15
+    assert cadence["min_seconds"] == 10
+    assert cadence["fail_streak"] == 0
+    assert cadence["last_tick_elapsed"] is None
+    assert cadence["next_in_seconds"] is None
+
+
+def test_config_schema_accepts_below_60(tmp_path):
+    """PUT /config 的 Pydantic 边界必须跟着 store 走, 不能还写死 60 (v0.3.83 实测回归)。
+
+    真实现场: 界面把间隔调成 15 秒 → 422 `Input should be greater than or equal
+    to 60` → 配置根本落不了盘, 用户以为改了其实还是 60 秒。
+    """
+    from pydantic import ValidationError
+
+    from app.custom.xueqiu_follow import store
+    from app.custom.xueqiu_follow.routes import ConfigIn
+
+    assert ConfigIn(interval_seconds=10).interval_seconds == 10
+    assert ConfigIn(interval_seconds=15).interval_seconds == 15
+    assert ConfigIn(interval_seconds=store.MAX_INTERVAL_SECONDS).interval_seconds == 86400
+    for bad in (9, 0, -1, store.MAX_INTERVAL_SECONDS + 1):
+        try:
+            ConfigIn(interval_seconds=bad)
+        except ValidationError:
+            continue
+        raise AssertionError(f"interval_seconds={bad} 本该被拒")
+

@@ -32,6 +32,7 @@ import { PlanPanel } from './PlanPanel'
 import { executionApi, executionListKey } from './executionClient'
 import { detailLines, detailTitle } from './detailText'
 import { closedHoldText, closedReasonsText, closedTotals } from './closedToday'
+import { lotsText, lotsTitle, stampText, timeText } from './stamp'
 import { pendingTodayBadge } from './pendingToday'
 
 const ORDER_TYPE_LABEL: Record<string, string> = {
@@ -2779,6 +2780,7 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                         {/* v0.3.35 列序对齐 zdk: 名称/代码 → 数量 → 现价 → 成本 → 盈亏 → 买入区间 → 止损 → 目标1/2 → 市值 → 仓位% */}
                         <th className="py-1.5 font-normal">代码</th>
                         <th className="py-1.5 text-right font-normal">数量</th>
+                        <th className="py-1.5 text-right font-normal" title="最早那批的成交时刻(精确到秒)；同一标的分多次买入时右侧 +N 表示还有 N 批, 悬浮可看全部批次">买入时间</th>
                         <th className="py-1.5 text-right font-normal">现价</th>
                         <th className="py-1.5 text-right font-normal">成本</th>
                         <th className="py-1.5 text-right font-normal" title="持仓浮动盈亏 (现价 − 成本) × 数量；今日盈亏与它不同, 只算今天这天的涨跌">累计盈亏</th>
@@ -2803,20 +2805,43 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                             )}
                           </td>
                           <td className="py-1.5 text-right">{h.qty}</td>
-                          <td className="py-1.5 text-right">{fmtMoney(h.last_price, 3)}</td>
+                          <td
+                            className="whitespace-nowrap py-1.5 text-right text-muted"
+                            title={[
+                              lotsTitle(h.lots) || stampText(h.open_date, h.open_ts),
+                              '排队 = 涨跌停封死时挂单排队的时刻, 后面是收盘结算的成交时刻',
+                            ].join('\n')}
+                          >
+                            {lotsText(h.lots)}
+                          </td>
+                          <td className="py-1.5 text-right">
+                            {fmtMoney(h.last_price, 3)}
+                            {h.suspended && (
+                              <span
+                                className="ml-1 rounded bg-warning/15 px-1 text-[10px] text-warning"
+                                title={`停牌: 最新交易日没有成交, 现价取停牌前最后一根收盘 (${h.price_date || '--'}), 今日盈亏按 0 计`}
+                              >
+                                停牌
+                              </span>
+                            )}
+                          </td>
                           <td className="py-1.5 text-right">{fmtMoney(h.avg_cost, 3)}</td>
                           <td className={cn('py-1.5 text-right', priceColorClass(h.pnl))}>
                             {(h.pnl >= 0 ? '+' : '') + fmtMoney(h.pnl, 0)} ({fmtPct(h.pnl_pct / 100)})
                           </td>
                           <td
-                            className={cn('py-1.5 text-right', priceColorClass(h.day_pnl))}
-                            title={h.prev_close != null ? `昨收 ${fmtMoney(h.prev_close, 3)}` : '缺昨收, 无法计算今日盈亏'}
+                            className={cn('py-1.5 text-right', h.suspended ? 'text-muted' : priceColorClass(h.day_pnl))}
+                            title={h.suspended
+                              ? `停牌: 最新交易日没有成交, 今日盈亏按 0 计 (现价取停牌前最后一根收盘)`
+                              : h.prev_close != null ? `昨收 ${fmtMoney(h.prev_close, 3)}` : '缺昨收, 无法计算今日盈亏'}
                           >
-                            {h.day_pnl == null
-                              ? '--'
-                              : `${h.day_pnl >= 0 ? '+' : ''}${fmtMoney(h.day_pnl, 0)}${
-                                  h.day_pnl_pct == null ? '' : ` (${fmtPct(h.day_pnl_pct / 100)})`
-                                }`}
+                            {h.suspended
+                              ? '0'
+                              : h.day_pnl == null
+                                ? '--'
+                                : `${h.day_pnl >= 0 ? '+' : ''}${fmtMoney(h.day_pnl, 0)}${
+                                    h.day_pnl_pct == null ? '' : ` (${fmtPct(h.day_pnl_pct / 100)})`
+                                  }`}
                           </td>
                           <td className="whitespace-nowrap py-1.5 text-right text-muted" title="计划买入区间（zone 模式）">
                             {h.plan_entry_low != null && h.plan_entry_high != null
@@ -2838,16 +2863,23 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
               )}
             </div>
 
-            {/* v0.3.61 (用户 m37052): 当日卖光的票一卖掉就从持仓表消失, 看不到赚了多少。
-                仿同花顺手机版单独列一期: 这趟总盈亏 + 今日盈亏 两个口径。 */}
+            {/* v0.3.61 (用户 m37052): 当日卖出的票一卖掉就从持仓表消失, 看不到赚了多少。
+                仿同花顺手机版单独列一期: 这趟总盈亏 + 今日盈亏 两个口径。
+                v0.3.105 (用户 m12552): 部分卖出的标的也进本卡 (只统计已卖出股数的
+                已实现盈亏, 剩余持仓仍在持仓表), 卡片合计 + 持仓表日盈亏 = 账户今日盈亏。 */}
             {closedToday.length > 0 && (
               <div className="rounded-card border border-border bg-surface p-4">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
                   <div className="text-sm font-medium">
-                    今日已清仓 <span className="ml-1 text-[10px] text-muted">{closedToday.length} 只 · 今日卖完</span>
+                    今日已清仓 <span className="ml-1 text-[10px] text-muted">
+                      {closedToday.length} 只 · 清仓 {closedToday.filter(c => !c.still_held).length} 只
+                      {closedToday.some(c => c.still_held)
+                        ? ` + 部分卖出 ${closedToday.filter(c => c.still_held).length} 只`
+                        : ''}
+                    </span>
                   </div>
                   <div className="text-[10px] text-muted">
-                    合计：今日 <span className={priceColorClass(closedSum.daySum)}>{(closedSum.daySum >= 0 ? '+' : '') + fmtMoney(closedSum.daySum, 0)}</span>
+                    合计：今日已实现 <span className={priceColorClass(closedSum.daySum)}>{(closedSum.daySum >= 0 ? '+' : '') + fmtMoney(closedSum.daySum, 0)}</span>
                     {' · '}这趟 <span className={priceColorClass(closedSum.pnlSum)}>{(closedSum.pnlSum >= 0 ? '+' : '') + fmtMoney(closedSum.pnlSum, 0)}</span>
                   </div>
                 </div>
@@ -2861,7 +2893,8 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                         <th className="py-1.5 text-right font-normal" title="今日卖出均价(已扣卖出费)">卖出价</th>
                         <th className="py-1.5 text-right font-normal" title="今日盈亏 = 卖出净额 − 昨收×股数; 当天买当天卖的基准用买入价">今日盈亏</th>
                         <th className="py-1.5 text-right font-normal" title="这趟总盈亏 = 卖出净额 − 买入成本(含费用), 与「今日盈亏」不同">这趟总盈亏</th>
-                        <th className="py-1.5 text-right font-normal" title="从建仓日到今天的自然日数">持有</th>
+                        <th className="py-1.5 text-right font-normal" title="从建仓到今天的自然日数">持有</th>
+                        <th className="py-1.5 text-right font-normal" title="最早那批买入的成交时刻 / 最后一笔卖出的成交时刻(精确到秒)">买入 / 卖出时间</th>
                         <th className="py-1.5 font-normal" title="触发卖出的条件(来自交易计划/自动跟单)">卖出条件</th>
                       </tr>
                     </thead>
@@ -2872,6 +2905,11 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                             {c.symbol}
                             {(c.name || symbolNames[c.symbol]) && (
                               <span className="ml-1.5 text-[10px] text-muted">{c.name || symbolNames[c.symbol]}</span>
+                            )}
+                            {c.still_held && (
+                              <span className="ml-1.5 text-[10px] text-accent" title={`还有 ${c.remaining_qty ?? 0} 股未卖, 浮动盈亏在持仓表`}>
+                                部分卖出·剩{c.remaining_qty ?? 0}股
+                              </span>
                             )}
                           </td>
                           <td className="py-1.5 text-right">{c.qty}</td>
@@ -2891,6 +2929,30 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                             <span className="ml-1 text-[10px] opacity-70">({fmtPct(c.pnl_pct / 100)})</span>
                           </td>
                           <td className="py-1.5 text-right text-muted" title={`建仓 ${c.open_date}`}>{closedHoldText(c.hold_days)}</td>
+                          <td
+                            className="whitespace-nowrap py-1.5 text-right text-[10px] text-muted"
+                            title={[
+                              c.open_queued_time
+                                ? `买入 ${c.open_queued_time} 挂单排队 → ${stampText(c.open_date, c.open_ts)} 成交`
+                                : `买入 ${stampText(c.open_date, c.open_ts)}`,
+                              c.close_queued_time
+                                ? `卖出 ${c.close_queued_time} 挂单排队 → ${stampText(c.close_date, c.close_ts)} 成交`
+                                : `卖出 ${stampText(c.close_date, c.close_ts)}`,
+                            ].join('\n')}
+                          >
+                            {/* v0.3.98 (用户 m04234): 排队成交时真正的意思是
+                                「几点挂单排队」, 成交时刻(15:xx/16:xx)是收盘结算。 */}
+                            <div>
+                              {c.open_queued_time
+                                ? <><span className="text-accent">{c.open_queued_time}</span> 排队</>
+                                : stampText(c.open_date, c.open_ts)}
+                            </div>
+                            <div>
+                              {c.close_queued_time
+                                ? <><span className="text-accent">{c.close_queued_time}</span> 排队</>
+                                : stampText(c.close_date, c.close_ts)}
+                            </div>
+                          </td>
                           <td className="max-w-[260px] py-1.5 font-sans text-[10px] text-muted">
                             {closedReasonsText(c.reasons) === '—'
                               ? '—'
@@ -2904,6 +2966,8 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                 <div className="mt-2 text-[10px] text-muted">
                   口径：<b>今日盈亏</b> = 卖出净额 − 昨收×股数（当天买当天卖的用买入价当基准，只算今天这段涨跌）；
                   <b>这趟总盈亏</b> = 卖出净额 − 买入成本（含买卖两边费用），是从建仓到今天这一整趟的结果。两个数不同是正常的。
+                  部分卖出的标的只统计<b>已卖出股数</b>的已实现盈亏，剩余持仓的浮动盈亏在「当前持仓」表；
+                  本卡「今日已实现」 + 持仓表「今日盈亏」 = 账户「今日盈亏」。
                 </div>
               </div>
             )}
@@ -3006,7 +3070,32 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                           </span>
                         )
                       })()}
-                      <span className="min-w-0 flex-1 truncate text-[11px] text-muted" title={o.reason ?? undefined}>
+                      {o.queue && (
+                        // v0.3.98 (用户 m04234): 涨跌停封死的单子不当场成交, 只在收盘
+                        // 结算按板价入账, 于是 filled_at 是 15:xx/16:xx。这里把「几点
+                        // 挂上去排队」直接摆出来, 否则用户以为「16:37 才买入」。
+                        <span
+                          className={cn(
+                            'shrink-0 rounded-full px-1.5 py-px text-[10px] leading-4 whitespace-nowrap',
+                            o.queue.state === 'filled' ? 'bg-bull/10 text-bull'
+                              : o.queue.state === 'expired' ? 'bg-warning/10 text-warning'
+                              : 'bg-accent/10 text-accent',
+                          )}
+                          title={o.queue.label}
+                        >
+                          {o.queue.state === 'filled'
+                            // v0.3.101 (用户 m07641): 排队中炸板成交 ≠ 按板价成交。
+                            // 老版本一律写「排队成交」, 配合「按涨停板 X 成交」的 title,
+                            // 与账上的实时成交价矛盾 (000592: 说 6.59, 实 6.4832)。
+                            ? (o.queue.basis === 'intraday'
+                              ? `${o.queue.queued_time} 开板成交`
+                              : `${o.queue.queued_time} 排队成交`)
+                            : o.queue.state === 'expired'
+                              ? `${o.queue.queued_time} 排队作废`
+                              : `${o.queue.queued_time} 排队中`}
+                        </span>
+                      )}
+                      <span className="min-w-0 flex-1 truncate text-[11px] text-muted" title={o.queue?.label ?? o.reason ?? undefined}>
                         {o.status === 'filled' && o.fill_price != null ? `@ ${fmtMoney(o.fill_price, 3)}` : o.reason ?? ''}
                       </span>
                       <DetailBadge detail={o.detail} align="right" />
@@ -3023,7 +3112,27 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                   {trades.length === 0 && <div className="py-6 text-center text-xs text-muted">暂无成交</div>}
                   {trades.map((f: PaperFill) => (
                     <div key={`${f.seq}-${f.order_id ?? 'corp'}`} className="flex items-center gap-2 rounded-btn px-2 py-1.5 font-mono text-xs hover:bg-elevated/50">
-                      <span className="w-14 shrink-0 text-muted">{f.date}</span>
+                      <span
+                        className="w-[150px] shrink-0 text-muted"
+                        title={f.queue
+                          ? `${f.queue.label}\n入账时刻 ${stampText(f.date, f.ts)} (收盘结算)`
+                          : stampText(f.date, f.ts)}
+                      >
+                        {stampText(f.date, f.ts)}
+                      </span>
+                      {f.queue && (
+                        // v0.3.98 (用户 m04234): 排队成交的 ts 是收盘结算时刻,
+                        // 真正挂单排队的时间在这里。不标出来的话, 用户会以为
+                        // 「16:35:57 才买入」。
+                        // v0.3.101 (用户 m07641): 排队中炸板成交的台账价低于板价,
+                        // 标成「开板成交」, 不能与「按板价成交」混为一谈。
+                        <span
+                          className="shrink-0 rounded-full bg-bull/10 px-1.5 py-px font-sans text-[10px] leading-4 whitespace-nowrap text-bull"
+                          title={f.queue.label}
+                        >
+                          {f.queue.queued_time} {f.queue.off_board ? '开板成交' : '挂单排队'}
+                        </span>
+                      )}
                       {f.kind === 'corp_action' ? (
                         <span className="text-accent">除权 ×{f.factor} ({f.symbol}: {f.qty_before} → )</span>
                       ) : (
@@ -3056,6 +3165,8 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                           <th className="py-1.5 text-right font-normal">数量</th>
                           <th className="py-1.5 text-right font-normal">开仓日</th>
                           <th className="py-1.5 text-right font-normal">平仓日</th>
+                          <th className="py-1.5 text-right font-normal" title="开仓那笔买入的成交时刻">开仓时间</th>
+                          <th className="py-1.5 text-right font-normal" title="平仓那笔卖出的成交时刻">平仓时间</th>
                           <th className="py-1.5 text-right font-normal">持有天数</th>
                           <th className="py-1.5 text-right font-normal">回合盈亏</th>
                           <th className="py-1.5 text-right font-normal">收益率</th>
@@ -3070,8 +3181,36 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                               {symbolNames[rt.symbol] && <span className="ml-1.5 text-[10px] text-muted">{symbolNames[rt.symbol]}</span>}
                             </td>
                             <td className="py-1.5 text-right">{rt.qty}</td>
-                            <td className="py-1.5 text-right text-muted">{rt.open_date}</td>
-                            <td className="py-1.5 text-right text-muted">{rt.close_date}</td>
+                            <td className="whitespace-nowrap py-1.5 text-right text-muted">{rt.open_date}</td>
+                            <td className="whitespace-nowrap py-1.5 text-right text-muted">{rt.close_date}</td>
+                            <td
+                              className="whitespace-nowrap py-1.5 text-right text-muted"
+                              title={rt.open_queued_time
+                                ? `${rt.open_queued_time} 挂单排队 → ${stampText(rt.open_date, rt.open_ts)} 成交`
+                                : stampText(rt.open_date, rt.open_ts)}
+                            >
+                              {rt.open_queued_time ? (
+                                // v0.3.98 (用户 m04234): 排队成交的成交时刻是收盘结算,
+                                // 把挂单时刻摆在前面, 后面小字标「排队」。
+                                <span title={rt.open_queued_time}>
+                                  <span className="text-accent">{rt.open_queued_time}</span>
+                                  <span className="ml-1 text-[10px]">排队</span>
+                                </span>
+                              ) : timeText(rt.open_ts, rt.open_time)}
+                            </td>
+                            <td
+                              className="whitespace-nowrap py-1.5 text-right text-muted"
+                              title={rt.close_queued_time
+                                ? `${rt.close_queued_time} 挂单排队 → ${stampText(rt.close_date, rt.close_ts)} 成交`
+                                : stampText(rt.close_date, rt.close_ts)}
+                            >
+                              {rt.close_queued_time ? (
+                                <span title={rt.close_queued_time}>
+                                  <span className="text-accent">{rt.close_queued_time}</span>
+                                  <span className="ml-1 text-[10px]">排队</span>
+                                </span>
+                              ) : timeText(rt.close_ts, rt.close_time)}
+                            </td>
                             <td className="py-1.5 text-right text-secondary">{rt.holding_days}天</td>
                             <td className={cn('py-1.5 text-right', priceColorClass(rt.pnl))}>
                               {(rt.pnl >= 0 ? '+' : '') + fmtMoney(rt.pnl, 0)}

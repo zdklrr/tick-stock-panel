@@ -54,9 +54,15 @@ def route(monkeypatch, tmp_path):
             return frame
 
     monkeypatch.setattr(kline_sync.preferences, "get_daily_data_provider", lambda: "test")
+    monkeypatch.setattr(
+        kline_sync.preferences, "resolve_provider_chain",
+        lambda field: ["test"] if field == "daily_data_provider" else ["tickflow"],
+    )
     monkeypatch.setattr(custom, "provider_has_dataset", lambda name, dataset: dataset == "daily")
     monkeypatch.setattr(custom, "get_provider", lambda _: Provider())
-    tickflow = Mock(side_effect=AssertionError("must not bypass the selected provider"))
+    tickflow = Mock(return_value=SimpleNamespace(
+        klines=SimpleNamespace(ex_factors=Mock(return_value=pl.DataFrame())),
+    ))
     monkeypatch.setattr(kline_sync, "get_client", tickflow)
     monkeypatch.setattr(api, "_get_asset_info", lambda *a: {"name": "test ETF"})
     monkeypatch.setattr(api, "_maybe_inject_live_candle", lambda request, symbol, rows, asset: rows)
@@ -76,17 +82,32 @@ def test_detail_daily_uses_selected_provider_and_asset(route):
     tickflow.assert_not_called()
 
 
-def test_detail_does_not_silently_switch_when_selected_provider_fails(route, monkeypatch):
-    request, _, tickflow = route
+def test_detail_falls_back_to_tickflow_when_selected_provider_fails(route, monkeypatch):
+    request, _, _ = route
+    attempts: list[str] = []
 
-    def broken(*args, **kwargs):
+    def broken(name):
+        attempts.append(name)
         raise RuntimeError("test source failed")
 
     monkeypatch.setattr(custom, "get_provider", broken)
-    with pytest.raises(api.HTTPException) as error:
-        api.get_daily(request, ETF, 120, str(DAY), str(DAY), None)
-    assert error.value.status_code == 502
-    tickflow.assert_not_called()
+    monkeypatch.setattr(
+        kline_sync.preferences, "resolve_provider_chain",
+        lambda field: ["test", "tickflow"] if field == "daily_data_provider" else ["tickflow"],
+    )
+    monkeypatch.setattr(
+        kline_sync,
+        "_iter_tickflow_daily_frames",
+        lambda *args, **kwargs: iter([pl.DataFrame({
+            "symbol": [ETF], "date": [DAY], "open": [1.0], "high": [1.0], "low": [1.0],
+            "close": [1.0], "volume": [100.0], "amount": [100.0],
+        })]),
+    )
+
+    result = api.get_daily(request, ETF, 120, str(DAY), str(DAY), None)
+    assert attempts == ["test"]
+    assert result["asset_type"] == "etf"
+    assert result["rows"][0]["date"] == DAY
 
 
 def test_detail_adjustment_uses_selected_source_without_tickflow_permission(monkeypatch):

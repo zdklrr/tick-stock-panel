@@ -37,9 +37,17 @@ def test_default_interval_is_10_minutes():
     assert store._clamp_interval("bad") == 600
 
 
+def test_interval_floor_lowered_to_10s_v0383():
+    """v0.3.83 (用户 m46478 / m46516): 下限 60 → 10 秒, 防风控改由 client 节流负责。"""
+    assert store.MIN_INTERVAL_SECONDS == 10
+    assert store.MAX_INTERVAL_SECONDS == 86400
+    assert store._clamp_interval(5) == 10
+    assert store._clamp_interval(30) == 30
+
+
 def test_save_config_clamps_interval(tmp_path):
     cfg = store.save_config(tmp_path, {"interval_seconds": 5})
-    assert cfg["interval_seconds"] == 60
+    assert cfg["interval_seconds"] == store.MIN_INTERVAL_SECONDS
     cfg = store.save_config(tmp_path, {"interval_seconds": 999999})
     assert cfg["interval_seconds"] == 86400
 
@@ -298,6 +306,45 @@ def test_apply_orders_passes_name_to_paper(tmp_path, monkeypatch):
     assert call["detail"]["symbol_name"] == "贵州茅台"
     assert call["detail"]["kind"] == "xueqiu_buy"
     assert results[0]["ok"] is True
+
+
+# ---------------- 请求节流 (v0.3.83) ----------------
+
+
+def test_client_global_throttle_gap(monkeypatch):
+    """`client._get()` 必须在真实请求前等待, 保证相邻请求 >= `_MIN_REQ_GAP`。
+
+    v0.3.83: 轮询下限降到 10 秒后, 一轮 tick 会连打多次雪球; 不加节流就变成
+    「十几毫秒连发一串」—— 正是 WAF 最容易判爬虫的形态。这里不联网, 只验证
+    节流逻辑本身: 把 `_last_req_at` 拨到「刚刚」, `_get` 应当先 sleep 再发请求。
+    """
+    import time as _time
+
+    from app.custom.xueqiu_follow import client as xq
+
+    slept: list[float] = []
+    monkeypatch.setattr(xq.time, "sleep", lambda s: slept.append(s))
+    # 让真正的网络调用一定失败, 只走节流这一段
+    monkeypatch.setattr(
+        xq.urllib.request,
+        "urlopen",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("no network in test")),
+    )
+    xq._last_req_at = _time.monotonic()  # 假装上一次请求刚刚发生
+    c = xq.XueqiuClient("")
+    with pytest.raises(xq.XueqiuError):
+        c._get("/cubes/show.json?symbol=ZH3636516")
+    assert slept, "节流没有生效: 相邻请求之间必须 sleep"
+    assert 0 < slept[0] <= xq._MIN_REQ_GAP
+
+
+def test_client_uses_shared_throttle_across_instances():
+    """节流必须是模块级的 —— 一轮 tick 会新建 client, 手动「跟一次」也是新实例。"""
+    from app.custom.xueqiu_follow import client as xq
+
+    assert xq._MIN_REQ_GAP >= 1.0
+    assert hasattr(xq, "_gap_lock")
+    assert hasattr(xq, "_last_req_at")
 
 
 # ---------------- 纯解析函数 ----------------

@@ -1,7 +1,7 @@
 """Webhook 推送适配器 — 把告警事件推送到外部 IM / 量化软件。
 
-职责: 把后端产生的告警事件, 通过用户配置的 Webhook 地址推送到外部。
-     目前支持飞书、企业微信和通用第三方 JSON Webhook。
+职责: 把后端产生的告警事件, 通过用户配置的 Webhook / Bot 推送到外部。
+     目前支持飞书、企业微信、钉钉、Telegram、PushPlus(微信)、QQ(OneBot) 和通用第三方 JSON Webhook。
 
 飞书自定义机器人接入:
   1. 飞书群 → 群设置 → 群推送 Webhook → 添加「自定义机器人」
@@ -20,7 +20,7 @@ import hmac
 import json
 import logging
 import time
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -419,3 +419,255 @@ def send_custom(
 
     logger.warning("第三方 Webhook 推送最终失败(已重试 %d 次): %s", max_attempts, last_err)
     return False
+
+
+# ================================================================
+# 钉钉群机器人
+# ================================================================
+#
+# 与飞书/企微同构: POST JSON, 成功响应 {"errcode":0,"errmsg":"ok"}。
+# 差异:
+#   1. 地址形如 https://oapi.dingtalk.com/robot/send?access_token=xxx
+#   2. 加签: string_to_sign = f"{timestamp}\n{secret}", 用 secret 作 key 做
+#      HMAC-SHA256 (消息为 string_to_sign), base64 后 urlencode 拼到 query。
+#   3. 加签时 timestamp 必须是毫秒时间戳, 与 sign 一起放在 URL query 上。
+
+_DINGTALK_HOOK_PREFIX = "https://oapi.dingtalk.com/robot/send"
+
+
+def is_valid_dingtalk_url(url: str) -> bool:
+    """校验是否为合法的钉钉群机器人 Webhook 地址。"""
+    return bool(url) and url.startswith(_DINGTALK_HOOK_PREFIX)
+
+
+def _gen_dingtalk_sign(timestamp_ms: str, secret: str) -> str:
+    """钉钉加签: HMAC-SHA256(key=secret, msg=f"{timestamp_ms}\\n{secret}") → base64。"""
+    string_to_sign = f"{timestamp_ms}\n{secret}"
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        string_to_sign.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    return base64.b64encode(digest).decode("utf-8")
+
+
+def _post_json_checked(
+    url: str,
+    payload: dict,
+    ok_check,
+    *,
+    headers: dict | None = None,
+    max_attempts: int = 3,
+    label: str = "推送",
+) -> bool:
+    """POST JSON 并按业务码判定成败, 5xx/网络异常退避重试, 业务失败不重试。"""
+    import httpx
+
+    last_err = ""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = httpx.post(url, json=payload, headers=headers, timeout=5.0)
+            if 200 <= resp.status_code < 300:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    return True  # 非 JSON 的 2xx, 视为成功
+                if ok_check(data):
+                    return True
+                logger.warning("%s业务失败(不重试): %s", label, data)
+                return False
+            last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            if resp.status_code < 500:
+                logger.warning("%s失败(不重试, 客户端错误): %s", label, last_err)
+                return False
+        except Exception as exc:  # noqa: BLE001 — 网络/超时, 可重试
+            last_err = str(exc)
+        if attempt < max_attempts:
+            time.sleep(min(2 ** (attempt - 1), 3))
+    logger.warning("%s最终失败(已重试 %d 次): %s", label, max_attempts, last_err)
+    return False
+
+
+def _dingtalk_ok(data) -> bool:
+    return isinstance(data, dict) and data.get("errcode") == 0
+
+
+def _dingtalk_url_with_sign(webhook_url: str, secret: str) -> str:
+    """启用加签时把 timestamp/sign 拼到 Webhook URL query 上。"""
+    if not secret:
+        return webhook_url
+    timestamp_ms = str(int(time.time() * 1000))
+    sign = quote_plus(_gen_dingtalk_sign(timestamp_ms, secret))
+    sep = "&" if "?" in webhook_url else "?"
+    return f"{webhook_url}{sep}timestamp={timestamp_ms}&sign={sign}"
+
+
+def send_dingtalk(
+    webhook_url: str,
+    title: str,
+    body: str,
+    secret: str = "",
+    max_attempts: int = 3,
+) -> bool:
+    """推送一条文本消息到钉钉群机器人。secret 非空时自动加签。"""
+    if not is_valid_dingtalk_url(webhook_url):
+        return False
+    text = _truncate(f"{title}\n{body}".strip())
+    if not text:
+        return False
+    url = _dingtalk_url_with_sign(webhook_url, secret)
+    payload = {"msgtype": "text", "text": {"content": text}}
+    return _post_json_checked(url, payload, _dingtalk_ok, max_attempts=max_attempts, label="钉钉推送")
+
+
+def send_dingtalk_markdown(
+    webhook_url: str,
+    title: str,
+    body_md: str,
+    secret: str = "",
+    max_attempts: int = 3,
+) -> bool:
+    """推送一条 markdown 消息到钉钉群机器人 (用于完整复盘报告)。"""
+    if not is_valid_dingtalk_url(webhook_url):
+        return False
+    text = _truncate_to_bytes(body_md or "", 18000, suffix=_WECOM_TRUNCATED_HINT)
+    if not text.strip():
+        return False
+    url = _dingtalk_url_with_sign(webhook_url, secret)
+    payload = {
+        "msgtype": "markdown",
+        "markdown": {"title": title or "通知", "text": text},
+    }
+    return _post_json_checked(url, payload, _dingtalk_ok, max_attempts=max_attempts, label="钉钉推送")
+
+
+# ================================================================
+# Telegram Bot
+# ================================================================
+
+_TELEGRAM_MAX_LEN = 4000
+_TELEGRAM_API_PREFIX = "https://api.telegram.org/bot"
+
+
+def is_valid_telegram_token(token: str) -> bool:
+    """Bot Token 形如 123456789:AAxxxxxxxx, 至少包含一个冒号且无空白/斜杠。"""
+    token = (token or "").strip()
+    if ":" not in token or len(token) < 10:
+        return False
+    return not any(ch in token for ch in " \t\r\n/")
+
+
+def _telegram_ok(data) -> bool:
+    return isinstance(data, dict) and data.get("ok") is True
+
+
+def send_telegram(
+    bot_token: str,
+    chat_id: str,
+    title: str,
+    body: str,
+    max_attempts: int = 3,
+) -> bool:
+    """通过 Telegram Bot API 发送一条文本消息。"""
+    token = (bot_token or "").strip()
+    chat = str(chat_id or "").strip()
+    if not is_valid_telegram_token(token) or not chat:
+        return False
+    text = _truncate_to_bytes(f"{title}\n{body}".strip(), _TELEGRAM_MAX_LEN)
+    if not text:
+        return False
+    url = f"{_TELEGRAM_API_PREFIX}{token}/sendMessage"
+    payload = {
+        "chat_id": chat,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    return _post_json_checked(url, payload, _telegram_ok, max_attempts=max_attempts, label="Telegram 推送")
+
+
+# ================================================================
+# PushPlus (微信消息推送)
+# ================================================================
+
+_PUSHPLUS_API = "https://www.pushplus.plus/send"
+_PUSHPLUS_MAX_LEN = 18000
+
+
+def _pushplus_ok(data) -> bool:
+    return isinstance(data, dict) and data.get("code") == 200
+
+
+def send_pushplus(
+    token: str,
+    title: str,
+    body: str,
+    max_attempts: int = 3,
+) -> bool:
+    """通过 PushPlus 把消息推送到微信 (需在 pushplus.plus 获取 token)。"""
+    token = (token or "").strip()
+    if not token:
+        return False
+    content = _truncate_to_bytes(body or "", _PUSHPLUS_MAX_LEN, suffix=_WECOM_TRUNCATED_HINT)
+    if not content.strip():
+        content = title or ""
+    payload = {
+        "token": token,
+        "title": (title or "通知")[:100],
+        "content": content,
+        "template": "markdown",
+    }
+    return _post_json_checked(_PUSHPLUS_API, payload, _pushplus_ok, max_attempts=max_attempts, label="PushPlus 推送")
+
+
+# ================================================================
+# QQ (OneBot v11 HTTP API)
+# ================================================================
+
+QQBOT_TARGET_TYPES = ("group", "private")
+
+
+def is_valid_qqbot_endpoint(endpoint: str) -> bool:
+    """OneBot HTTP API 根地址, 如 http://127.0.0.1:3000。"""
+    return is_valid_custom_url(endpoint)
+
+
+def _qqbot_ok(data) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if data.get("status") == "ok":
+        return True
+    return data.get("retcode") == 0
+
+
+def send_qqbot(
+    endpoint: str,
+    token: str,
+    target_type: str,
+    target_id: str,
+    title: str,
+    body: str,
+    max_attempts: int = 3,
+) -> bool:
+    """通过 OneBot v11 HTTP API 发送群/私聊消息 (如 go-cqhttp、NapCat、Lagrange)。"""
+    base = (endpoint or "").strip().rstrip("/")
+    target = str(target_id or "").strip()
+    if not is_valid_qqbot_endpoint(base) or not target:
+        return False
+    if target_type not in QQBOT_TARGET_TYPES:
+        return False
+    text = _truncate(f"{title}\n{body}".strip())
+    if not text:
+        return False
+    # OneBot 群号/QQ 号按数字传, 避免部分实现把纯数字字符串当非数字拒绝。
+    target_value: int | str = int(target) if target.isdigit() else target
+    if target_type == "group":
+        url = f"{base}/send_group_msg"
+        payload = {"group_id": target_value, "message": text}
+    else:
+        url = f"{base}/send_private_msg"
+        payload = {"user_id": target_value, "message": text}
+    headers = None
+    token = (token or "").strip()
+    if token:
+        headers = {"Authorization": f"Bearer {token}"}
+    return _post_json_checked(url, payload, _qqbot_ok, headers=headers, max_attempts=max_attempts, label="QQ 推送")

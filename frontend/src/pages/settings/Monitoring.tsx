@@ -7,6 +7,8 @@ import {
   Zap,
   Webhook,
   ChevronDown,
+  ExternalLink,
+  QrCode,
 } from 'lucide-react'
 import {
   usePreferences,
@@ -99,6 +101,32 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   const [customDraft, setCustomDraft] = useState(customWebhookUrl)
   const [customSecretDraft, setCustomSecretDraft] = useState('')
   const [customError, setCustomError] = useState('')
+  // 钉钉群机器人
+  const dingtalkWebhookUrl = prefs?.dingtalk_webhook_url ?? ''
+  const dingtalkWebhookSecret = prefs?.dingtalk_webhook_secret ?? ''
+  const [dingtalkDraft, setDingtalkDraft] = useState(dingtalkWebhookUrl)
+  const [dingtalkSecretDraft, setDingtalkSecretDraft] = useState(dingtalkWebhookSecret)
+  const [dingtalkError, setDingtalkError] = useState('')
+  // Telegram Bot
+  const telegramBotToken = prefs?.telegram_bot_token ?? ''
+  const telegramChatId = prefs?.telegram_chat_id ?? ''
+  const [telegramTokenDraft, setTelegramTokenDraft] = useState(telegramBotToken)
+  const [telegramChatDraft, setTelegramChatDraft] = useState(telegramChatId)
+  const [telegramError, setTelegramError] = useState('')
+  // PushPlus (微信推送)
+  const pushplusToken = prefs?.pushplus_token ?? ''
+  const [pushplusDraft, setPushplusDraft] = useState(pushplusToken)
+  const [pushplusError, setPushplusError] = useState('')
+  // QQ (OneBot v11 HTTP API)
+  const qqbotEndpoint = prefs?.qqbot_endpoint ?? ''
+  const qqbotToken = prefs?.qqbot_token ?? ''
+  const qqbotTargetType = prefs?.qqbot_target_type ?? 'group'
+  const qqbotTargetId = prefs?.qqbot_target_id ?? ''
+  const [qqbotEndpointDraft, setQqbotEndpointDraft] = useState(qqbotEndpoint)
+  const [qqbotTokenDraft, setQqbotTokenDraft] = useState(qqbotToken)
+  const [qqbotTargetTypeDraft, setQqbotTargetTypeDraft] = useState<'group' | 'private'>(qqbotTargetType)
+  const [qqbotTargetIdDraft, setQqbotTargetIdDraft] = useState(qqbotTargetId)
+  const [qqbotError, setQqbotError] = useState('')
   // SMTP 邮件通道
   const emailSmtpConfig = prefs?.email_smtp_config ?? EMPTY_EMAIL_SMTP
   const emailSmtpPasswordSet = prefs?.email_smtp_password_set ?? false
@@ -125,6 +153,10 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   const [wecomOpen, setWecomOpen] = useState(false)
   const [customOpen, setCustomOpen] = useState(false)
   const [emailOpen, setEmailOpen] = useState(false)
+  const [dingtalkOpen, setDingtalkOpen] = useState(false)
+  const [telegramOpen, setTelegramOpen] = useState(false)
+  const [pushplusOpen, setPushplusOpen] = useState(false)
+  const [qqbotOpen, setQqbotOpen] = useState(false)
   // 智能机器人配置区展开态
   const [botOpen, setBotOpen] = useState(false)
   useEffect(() => {
@@ -146,6 +178,23 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
     setBotIdDraft(wecomBotId)
     setBotSecretDraft(wecomBotSecret)
   }, [wecomBotId, wecomBotSecret])
+  useEffect(() => {
+    setDingtalkDraft(dingtalkWebhookUrl)
+    setDingtalkSecretDraft(dingtalkWebhookSecret)
+  }, [dingtalkWebhookUrl, dingtalkWebhookSecret])
+  useEffect(() => {
+    setTelegramTokenDraft(telegramBotToken)
+    setTelegramChatDraft(telegramChatId)
+  }, [telegramBotToken, telegramChatId])
+  useEffect(() => {
+    setPushplusDraft(pushplusToken)
+  }, [pushplusToken])
+  useEffect(() => {
+    setQqbotEndpointDraft(qqbotEndpoint)
+    setQqbotTokenDraft(qqbotToken)
+    setQqbotTargetTypeDraft(qqbotTargetType)
+    setQqbotTargetIdDraft(qqbotTargetId)
+  }, [qqbotEndpoint, qqbotToken, qqbotTargetType, qqbotTargetId])
 
   const save = useCallback(async (cfg: Record<string, unknown>) => {
     try {
@@ -245,6 +294,89 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   }, [customDraft, customSecretDraft, saveCustomWebhook])
   const testCustom = useMutation({
     mutationFn: () => api.sendTestWebhook('custom'),
+  })
+
+  // 钉钉群机器人 (webhook + 加签)
+  const saveDingtalkWebhook = useMutation({
+    mutationFn: ({ url, secret }: { url: string; secret?: string }) => api.updateDingtalkWebhook(url, secret),
+    onSuccess: () => {
+      setDingtalkError('')
+      toast('钉钉 Webhook 已保存', 'success')
+      qc.invalidateQueries({ queryKey: QK.preferences })
+    },
+    onError: (err: any) => setDingtalkError(String(err?.message ?? '保存失败')),
+  })
+  const DINGTALK_PREFIX = 'https://oapi.dingtalk.com/robot/send'
+  const submitDingtalk = useCallback(() => {
+    const url = dingtalkDraft.trim()
+    if (url && !url.startsWith(DINGTALK_PREFIX)) {
+      setDingtalkError('地址需以 ' + DINGTALK_PREFIX + ' 开头')
+      return
+    }
+    saveDingtalkWebhook.mutate({
+      url,
+      ...(dingtalkSecretDraft.trim() !== dingtalkWebhookSecret ? { secret: dingtalkSecretDraft.trim() } : {}),
+    })
+  }, [dingtalkDraft, dingtalkSecretDraft, dingtalkWebhookSecret, saveDingtalkWebhook])
+  const testDingtalk = useMutation({
+    mutationFn: () => api.sendTestWebhook('dingtalk'),
+  })
+
+  // Telegram Bot (token + chat_id)
+  const saveTelegram = useMutation({
+    mutationFn: ({ botToken, chatId }: { botToken: string; chatId: string }) => api.updateTelegram(botToken, chatId),
+    onSuccess: () => {
+      setTelegramError('')
+      toast('Telegram 配置已保存', 'success')
+      qc.invalidateQueries({ queryKey: QK.preferences })
+    },
+    onError: (err: any) => setTelegramError(String(err?.message ?? '保存失败')),
+  })
+  const submitTelegram = useCallback(() => {
+    saveTelegram.mutate({ botToken: telegramTokenDraft.trim(), chatId: telegramChatDraft.trim() })
+  }, [telegramTokenDraft, telegramChatDraft, saveTelegram])
+  const testTelegram = useMutation({
+    mutationFn: () => api.sendTestWebhook('telegram'),
+  })
+
+  // PushPlus (微信推送)
+  const savePushplus = useMutation({
+    mutationFn: (token: string) => api.updatePushplus(token),
+    onSuccess: () => {
+      setPushplusError('')
+      toast('PushPlus 配置已保存', 'success')
+      qc.invalidateQueries({ queryKey: QK.preferences })
+    },
+    onError: (err: any) => setPushplusError(String(err?.message ?? '保存失败')),
+  })
+  const submitPushplus = useCallback(() => {
+    savePushplus.mutate(pushplusDraft.trim())
+  }, [pushplusDraft, savePushplus])
+  const testPushplus = useMutation({
+    mutationFn: () => api.sendTestWebhook('pushplus'),
+  })
+
+  // QQ (OneBot v11 HTTP API)
+  const saveQqbot = useMutation({
+    mutationFn: (cfg: { endpoint: string; token: string; target_type: 'group' | 'private'; target_id: string }) =>
+      api.updateQqbot(cfg),
+    onSuccess: () => {
+      setQqbotError('')
+      toast('QQ 机器人配置已保存', 'success')
+      qc.invalidateQueries({ queryKey: QK.preferences })
+    },
+    onError: (err: any) => setQqbotError(String(err?.message ?? '保存失败')),
+  })
+  const submitQqbot = useCallback(() => {
+    saveQqbot.mutate({
+      endpoint: qqbotEndpointDraft.trim(),
+      token: qqbotTokenDraft.trim(),
+      target_type: qqbotTargetTypeDraft,
+      target_id: qqbotTargetIdDraft.trim(),
+    })
+  }, [qqbotEndpointDraft, qqbotTokenDraft, qqbotTargetTypeDraft, qqbotTargetIdDraft, saveQqbot])
+  const testQqbot = useMutation({
+    mutationFn: () => api.sendTestWebhook('qqbot'),
   })
 
   const saveEmailSmtp = useMutation({
@@ -970,6 +1102,310 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
               )}
             </div>
 
+            {/* 钉钉群机器人 (webhook + 加签) */}
+            <div className="rounded-btn border border-border/60 bg-base/40 overflow-hidden">
+              <div
+                onClick={() => setDingtalkOpen(o => !o)}
+                className="flex items-center gap-2 px-2.5 py-2 cursor-pointer transition-colors hover:bg-base/60"
+              >
+                <input
+                  type="checkbox"
+                  checked={webhookDefaultChannels.includes('dingtalk')}
+                  onChange={e => { e.stopPropagation(); toggleDefaultChannel('dingtalk', e.target.checked) }}
+                  onClick={e => e.stopPropagation()}
+                  title="作为新建规则的默认推送渠道"
+                  className="h-3 w-3 accent-accent cursor-pointer"
+                />
+                <span className="text-[11px] font-medium text-foreground">钉钉</span>
+                <span className="text-[9px] text-muted">群机器人 Webhook</span>
+                {webhookDefaultChannels.includes('dingtalk') && (
+                  <span className="rounded bg-accent/15 px-1 py-px text-[9px] text-accent">默认</span>
+                )}
+                <span className={`ml-auto text-[9px] ${dingtalkWebhookUrl ? 'text-emerald-500' : 'text-warning'}`}>
+                  {dingtalkWebhookUrl ? '已配置' : '未配置'}
+                </span>
+                <ChevronDown className={`h-3 w-3 text-muted transition-transform ${dingtalkOpen ? 'rotate-180' : ''}`} />
+              </div>
+
+              {dingtalkOpen && (
+                <div className="border-t border-border/60 bg-base/30 p-3">
+                  <label className="block space-y-1.5">
+                    <span className="text-[11px] text-muted">Webhook 地址</span>
+                    <input
+                      value={dingtalkDraft}
+                      onChange={e => { setDingtalkDraft(e.target.value); if (!testDingtalk.isPending) testDingtalk.reset() }}
+                      placeholder={DINGTALK_PREFIX + '?access_token=xxxxxxxx'}
+                      className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-accent/50"
+                    />
+                  </label>
+                  <label className="block mt-2 space-y-1.5">
+                    <span className="text-[11px] text-muted">加签密钥 (可选 · 安全设置选「加签」时填)</span>
+                    <input
+                      type="password"
+                      value={dingtalkSecretDraft}
+                      onChange={e => { setDingtalkSecretDraft(e.target.value); if (!testDingtalk.isPending) testDingtalk.reset() }}
+                      placeholder="以 SEC 开头的密钥，未启用加签则留空"
+                      className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-accent/50"
+                    />
+                  </label>
+                  {dingtalkError && <div className="mt-2 text-[11px] text-danger">{dingtalkError}</div>}
+                  <div className="mt-2 flex items-center gap-2">
+                    <button
+                      onClick={submitDingtalk}
+                      disabled={saveDingtalkWebhook.isPending || (dingtalkDraft.trim() === dingtalkWebhookUrl && dingtalkSecretDraft.trim() === dingtalkWebhookSecret)}
+                      className="px-3 py-1.5 rounded-btn bg-accent text-white text-xs font-medium disabled:opacity-50 cursor-pointer hover:bg-accent/90 transition-colors"
+                    >
+                      {saveDingtalkWebhook.isPending ? '保存中…' : '保存'}
+                    </button>
+                    <TestSendButton test={testDingtalk} configured={!!dingtalkWebhookUrl} />
+                    <TestResult test={testDingtalk} />
+                  </div>
+                  <details className="mt-3 text-[10px] text-muted">
+                    <summary className="cursor-pointer hover:text-secondary">如何获取钉钉机器人 Webhook?</summary>
+                    <ol className="mt-1.5 space-y-1 pl-4 list-decimal leading-relaxed">
+                      <li>钉钉群聊 → 右上角「群设置」→「机器人」→「添加机器人」</li>
+                      <li>选择「<b>自定义</b>」机器人，设置名称</li>
+                      <li>安全设置勾选「<b>加签</b>」，复制以 SEC 开头的密钥填到上方</li>
+                      <li>复制 Webhook 地址（含 access_token）粘贴保存</li>
+                    </ol>
+                  </details>
+                </div>
+              )}
+            </div>
+
+            {/* Telegram Bot (token + chat_id) */}
+            <div className="rounded-btn border border-border/60 bg-base/40 overflow-hidden">
+              <div
+                onClick={() => setTelegramOpen(o => !o)}
+                className="flex items-center gap-2 px-2.5 py-2 cursor-pointer transition-colors hover:bg-base/60"
+              >
+                <input
+                  type="checkbox"
+                  checked={webhookDefaultChannels.includes('telegram')}
+                  onChange={e => { e.stopPropagation(); toggleDefaultChannel('telegram', e.target.checked) }}
+                  onClick={e => e.stopPropagation()}
+                  title="作为新建规则的默认推送渠道"
+                  className="h-3 w-3 accent-accent cursor-pointer"
+                />
+                <span className="text-[11px] font-medium text-foreground">Telegram</span>
+                <span className="text-[9px] text-muted">Bot API</span>
+                {webhookDefaultChannels.includes('telegram') && (
+                  <span className="rounded bg-accent/15 px-1 py-px text-[9px] text-accent">默认</span>
+                )}
+                <span className={`ml-auto text-[9px] ${telegramBotToken && telegramChatId ? 'text-emerald-500' : 'text-warning'}`}>
+                  {telegramBotToken && telegramChatId ? '已配置' : '未配置'}
+                </span>
+                <ChevronDown className={`h-3 w-3 text-muted transition-transform ${telegramOpen ? 'rotate-180' : ''}`} />
+              </div>
+
+              {telegramOpen && (
+                <div className="border-t border-border/60 bg-base/30 p-3">
+                  <label className="block space-y-1.5">
+                    <span className="text-[11px] text-muted">Bot Token</span>
+                    <input
+                      value={telegramTokenDraft}
+                      onChange={e => { setTelegramTokenDraft(e.target.value); if (!testTelegram.isPending) testTelegram.reset() }}
+                      placeholder="123456:AAxxxxxxxx"
+                      className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-accent/50"
+                    />
+                  </label>
+                  <label className="block mt-2 space-y-1.5">
+                    <span className="text-[11px] text-muted">Chat ID</span>
+                    <input
+                      value={telegramChatDraft}
+                      onChange={e => { setTelegramChatDraft(e.target.value); if (!testTelegram.isPending) testTelegram.reset() }}
+                      placeholder="群组为负数(如 -1001234567890)，私聊填用户 ID"
+                      className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-accent/50"
+                    />
+                  </label>
+                  {telegramError && <div className="mt-2 text-[11px] text-danger">{telegramError}</div>}
+                  <div className="mt-2 flex items-center gap-2">
+                    <button
+                      onClick={submitTelegram}
+                      disabled={saveTelegram.isPending || (telegramTokenDraft.trim() === telegramBotToken && telegramChatDraft.trim() === telegramChatId)}
+                      className="px-3 py-1.5 rounded-btn bg-accent text-white text-xs font-medium disabled:opacity-50 cursor-pointer hover:bg-accent/90 transition-colors"
+                    >
+                      {saveTelegram.isPending ? '保存中…' : '保存'}
+                    </button>
+                    <TestSendButton test={testTelegram} configured={!!(telegramBotToken && telegramChatId)} />
+                    <TestResult test={testTelegram} />
+                  </div>
+                  <PushSetupHelp
+                    channel="telegram"
+                    intro="扫码或点直达链接打开 Telegram BotFather，按提示创建机器人并获取 Token。"
+                  />
+                  <details className="mt-3 text-[10px] text-muted">
+                    <summary className="cursor-pointer hover:text-secondary">如何获取 Bot Token 与 Chat ID?</summary>
+                    <ol className="mt-1.5 space-y-1 pl-4 list-decimal leading-relaxed">
+                      <li>在 Telegram 里找 <b>@BotFather</b> 发送 /newbot 创建机器人，得到 Token</li>
+                      <li>把机器人拉进目标群（或私聊发一条消息），给机器人发 /start</li>
+                      <li>向 <b>@userinfobot</b> 发送消息可拿到自己的用户 ID；群 ID 可通过
+                        https://api.telegram.org/bot&lt;Token&gt;/getUpdates 查看</li>
+                    </ol>
+                  </details>
+                </div>
+              )}
+            </div>
+
+            {/* PushPlus (微信推送) */}
+            <div className="rounded-btn border border-border/60 bg-base/40 overflow-hidden">
+              <div
+                onClick={() => setPushplusOpen(o => !o)}
+                className="flex items-center gap-2 px-2.5 py-2 cursor-pointer transition-colors hover:bg-base/60"
+              >
+                <input
+                  type="checkbox"
+                  checked={webhookDefaultChannels.includes('pushplus')}
+                  onChange={e => { e.stopPropagation(); toggleDefaultChannel('pushplus', e.target.checked) }}
+                  onClick={e => e.stopPropagation()}
+                  title="作为新建规则的默认推送渠道"
+                  className="h-3 w-3 accent-accent cursor-pointer"
+                />
+                <span className="text-[11px] font-medium text-foreground">微信</span>
+                <span className="text-[9px] text-muted">PushPlus</span>
+                {webhookDefaultChannels.includes('pushplus') && (
+                  <span className="rounded bg-accent/15 px-1 py-px text-[9px] text-accent">默认</span>
+                )}
+                <span className={`ml-auto text-[9px] ${pushplusToken ? 'text-emerald-500' : 'text-warning'}`}>
+                  {pushplusToken ? '已配置' : '未配置'}
+                </span>
+                <ChevronDown className={`h-3 w-3 text-muted transition-transform ${pushplusOpen ? 'rotate-180' : ''}`} />
+              </div>
+
+              {pushplusOpen && (
+                <div className="border-t border-border/60 bg-base/30 p-3">
+                  <label className="block space-y-1.5">
+                    <span className="text-[11px] text-muted">PushPlus Token</span>
+                    <input
+                      value={pushplusDraft}
+                      onChange={e => { setPushplusDraft(e.target.value); if (!testPushplus.isPending) testPushplus.reset() }}
+                      placeholder="在 pushplus.plus 微信扫码登录后复制 token"
+                      className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-accent/50"
+                    />
+                  </label>
+                  {pushplusError && <div className="mt-2 text-[11px] text-danger">{pushplusError}</div>}
+                  <div className="mt-2 flex items-center gap-2">
+                    <button
+                      onClick={submitPushplus}
+                      disabled={savePushplus.isPending || pushplusDraft.trim() === pushplusToken}
+                      className="px-3 py-1.5 rounded-btn bg-accent text-white text-xs font-medium disabled:opacity-50 cursor-pointer hover:bg-accent/90 transition-colors"
+                    >
+                      {savePushplus.isPending ? '保存中…' : '保存'}
+                    </button>
+                    <TestSendButton test={testPushplus} configured={!!pushplusToken} />
+                    <TestResult test={testPushplus} />
+                  </div>
+                  <PushSetupHelp
+                    channel="pushplus"
+                    intro="手机扫码或点直达链接打开 PushPlus，用微信登录后复制 token 填到上方。"
+                  />
+                  <details className="mt-3 text-[10px] text-muted">
+                    <summary className="cursor-pointer hover:text-secondary">PushPlus 是什么?</summary>
+                    <p className="mt-1.5 leading-relaxed">
+                      第三方微信推送服务（pushplus.plus），微信扫码登录后复制 token 填入即可把告警以
+                      Markdown 消息推送到个人微信。推送走 PushPlus 服务器，需自行在官网注册。
+                    </p>
+                  </details>
+                </div>
+              )}
+            </div>
+
+            {/* QQ (OneBot v11 HTTP API) */}
+            <div className="rounded-btn border border-border/60 bg-base/40 overflow-hidden">
+              <div
+                onClick={() => setQqbotOpen(o => !o)}
+                className="flex items-center gap-2 px-2.5 py-2 cursor-pointer transition-colors hover:bg-base/60"
+              >
+                <input
+                  type="checkbox"
+                  checked={webhookDefaultChannels.includes('qqbot')}
+                  onChange={e => { e.stopPropagation(); toggleDefaultChannel('qqbot', e.target.checked) }}
+                  onClick={e => e.stopPropagation()}
+                  title="作为新建规则的默认推送渠道"
+                  className="h-3 w-3 accent-accent cursor-pointer"
+                />
+                <span className="text-[11px] font-medium text-foreground">QQ</span>
+                <span className="text-[9px] text-muted">OneBot HTTP API</span>
+                {webhookDefaultChannels.includes('qqbot') && (
+                  <span className="rounded bg-accent/15 px-1 py-px text-[9px] text-accent">默认</span>
+                )}
+                <span className={`ml-auto text-[9px] ${qqbotEndpoint && qqbotTargetId ? 'text-emerald-500' : 'text-warning'}`}>
+                  {qqbotEndpoint && qqbotTargetId ? '已配置' : '未配置'}
+                </span>
+                <ChevronDown className={`h-3 w-3 text-muted transition-transform ${qqbotOpen ? 'rotate-180' : ''}`} />
+              </div>
+
+              {qqbotOpen && (
+                <div className="border-t border-border/60 bg-base/30 p-3">
+                  <label className="block space-y-1.5">
+                    <span className="text-[11px] text-muted">OneBot HTTP API 地址</span>
+                    <input
+                      value={qqbotEndpointDraft}
+                      onChange={e => { setQqbotEndpointDraft(e.target.value); if (!testQqbot.isPending) testQqbot.reset() }}
+                      placeholder="http://127.0.0.1:3000"
+                      className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-accent/50"
+                    />
+                  </label>
+                  <label className="block mt-2 space-y-1.5">
+                    <span className="text-[11px] text-muted">Access Token (可选)</span>
+                    <input
+                      type="password"
+                      value={qqbotTokenDraft}
+                      onChange={e => { setQqbotTokenDraft(e.target.value); if (!testQqbot.isPending) testQqbot.reset() }}
+                      placeholder="OneBot 未配置 token 则留空"
+                      className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-accent/50"
+                    />
+                  </label>
+                  <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-[7rem_1fr]">
+                    <label className="space-y-1.5">
+                      <span className="text-[11px] text-muted">目标类型</span>
+                      <select
+                        value={qqbotTargetTypeDraft}
+                        onChange={e => setQqbotTargetTypeDraft(e.target.value as 'group' | 'private')}
+                        className="h-9 w-full rounded-btn border border-border bg-base px-2 text-xs text-foreground"
+                      >
+                        <option value="group">群聊</option>
+                        <option value="private">私聊</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1.5">
+                      <span className="text-[11px] text-muted">{qqbotTargetTypeDraft === 'group' ? '群号' : 'QQ 号'}</span>
+                      <input
+                        value={qqbotTargetIdDraft}
+                        onChange={e => { setQqbotTargetIdDraft(e.target.value); if (!testQqbot.isPending) testQqbot.reset() }}
+                        placeholder={qqbotTargetTypeDraft === 'group' ? '例如 123456789' : '例如 10001'}
+                        className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-accent/50"
+                      />
+                    </label>
+                  </div>
+                  {qqbotError && <div className="mt-2 text-[11px] text-danger">{qqbotError}</div>}
+                  <div className="mt-2 flex items-center gap-2">
+                    <button
+                      onClick={submitQqbot}
+                      disabled={saveQqbot.isPending || (qqbotEndpointDraft.trim() === qqbotEndpoint && qqbotTokenDraft.trim() === qqbotToken && qqbotTargetTypeDraft === qqbotTargetType && qqbotTargetIdDraft.trim() === qqbotTargetId)}
+                      className="px-3 py-1.5 rounded-btn bg-accent text-white text-xs font-medium disabled:opacity-50 cursor-pointer hover:bg-accent/90 transition-colors"
+                    >
+                      {saveQqbot.isPending ? '保存中…' : '保存'}
+                    </button>
+                    <TestSendButton test={testQqbot} configured={!!(qqbotEndpoint && qqbotTargetId)} />
+                    <TestResult test={testQqbot} />
+                  </div>
+                  <PushSetupHelp
+                    channel="qqbot"
+                    intro="扫码或点直达链接打开 OneBot(NapCat) 文档，按指引部署 QQ 机器人并开启 HTTP API。"
+                  />
+                  <details className="mt-3 text-[10px] text-muted">
+                    <summary className="cursor-pointer hover:text-secondary">需要什么服务?</summary>
+                    <p className="mt-1.5 leading-relaxed">
+                      需要一个运行中的 OneBot v11 实现（如 NapCat / Lagrange / go-cqhttp），并开启
+                      HTTP API 服务；本应用会向 {'{endpoint}/send_group_msg'} 或
+                      {'{endpoint}/send_private_msg'} 发送 POST 请求。
+                    </p>
+                  </details>
+                </div>
+              )}
+            </div>
+
           </div>
         </Card>
       </div>
@@ -1019,6 +1455,56 @@ function TestResult({ test }: {
   }
   if (!text) return null
   return <span className={`min-w-0 text-[11px] leading-snug ${tone}`}>{text}</span>
+}
+
+// ===== 推送配置直达链接 + 二维码 =====
+// 后端 /api/settings/push-setup/{links,qr} 提供白名单映射; 扫码在手机上打开对应申请页。
+function PushSetupHelp({ channel, intro }: { channel: 'pushplus' | 'telegram' | 'qqbot'; intro?: string }) {
+  const [showQr, setShowQr] = useState(false)
+  const links = useQuery({
+    queryKey: ['push-setup-links'],
+    queryFn: api.pushSetupLinks,
+    staleTime: 24 * 60 * 60 * 1000,
+  })
+  const url = links.data?.[channel]
+  return (
+    <div className="mt-2 rounded-lg border border-accent/20 bg-accent/[0.04] p-2.5">
+      {intro && <p className="mb-2 text-[10px] leading-relaxed text-secondary">{intro}</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        {url ? (
+          <a
+            href={url}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 rounded-btn bg-accent/10 px-2 py-1 text-[11px] text-accent hover:bg-accent/20"
+          >
+            <ExternalLink className="h-3 w-3" /> 打开直达链接
+          </a>
+        ) : (
+          <span className="text-[10px] text-muted/50">链接加载中…</span>
+        )}
+        <button
+          type="button"
+          onClick={() => setShowQr(v => !v)}
+          className="inline-flex items-center gap-1 rounded-btn bg-elevated px-2 py-1 text-[11px] text-secondary hover:text-foreground"
+        >
+          <QrCode className="h-3 w-3" /> {showQr ? '收起二维码' : '扫码打开'}
+        </button>
+      </div>
+      {showQr && (
+        <div className="mt-2 flex justify-center">
+          <div className="rounded-lg border border-border bg-white p-2">
+            <img
+              src={`/api/settings/push-setup/qr?channel=${channel}`}
+              alt={`${channel} 配置二维码`}
+              className="h-32 w-32"
+              onError={() => toast('二维码加载失败，请用直达链接打开', 'error')}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  )
 }
 
 // ===== ToggleRow =====
