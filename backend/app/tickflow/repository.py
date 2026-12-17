@@ -1034,6 +1034,11 @@ class KlineRepository:
                 pl.col("low").tail(8).min().alias("_kdj_8d_low"),
                 pl.col("high").tail(8).max().alias("_kdj_8d_high"),
 
+                # CCI 递推状态: 历史 TP=(H+L+C)/3 序列 (复权口径, 与今日复权 TP 同基准)。
+                # n 最大 20, 取 tail(19) 历史根 + 今日 = 20 根窗口。
+                ((pl.col("high") + pl.col("low") + pl.col("close")) / 3.0)
+                .tail(19).alias("_cci_tp_hist"),
+
                 # 窗口内实际 K 线根数 (≤ 窗口天数): compute_enriched_today 据此把
                 # 历史不足的窗口指标置空, 与全量 rolling(窗口满才出值) 同口径
                 pl.len().alias("_window_len"),

@@ -200,6 +200,10 @@ ENRICHED_COLUMNS: dict[str, dict[str, str]] = {
     "rsi_6":                   "6日相对强弱指标",
     "rsi_14":                  "14日相对强弱指标",
     "rsi_24":                  "24日相对强弱指标",
+    # ── CCI (顺势指标) ────────────────────────────────────
+    "cci_5":                   "5日CCI指标",
+    "cci_14":                  "14日CCI指标",
+    "cci_20":                  "20日CCI指标",
     # ── 涨跌停判定价 (bool 信号列已迁移为自定义信号定义, 见 user_data/custom_signals) ──
     "limit_up_price":         "涨停判定价 (生效价-0.005容差; raw_close>=即涨停)",
     "limit_down_price":       "跌停判定价 (生效价+0.005容差; raw_close<=即跌停)",
@@ -225,6 +229,7 @@ ENRICHED_COLUMNS_BY_CATEGORY: dict[str, list[str]] = {
     "deviation": ["deviate_3d", "deviate_10d", "deviate_30d"],
     "volatility": ["annual_vol_20d"],
     "rsi":      ["rsi_6", "rsi_14", "rsi_24"],
+    "cci":      ["cci_5", "cci_14", "cci_20"],
     "signals":  [k for k in ENRICHED_COLUMNS if k.startswith("signal_")],
     "join":     ["name", "total_shares", "float_shares"],
 }
@@ -334,6 +339,9 @@ _INDICATOR_DEPS: dict[str, set[str]] = {
     "rsi_6": {"_delta", "_gain", "_loss"},
     "rsi_14": {"_delta", "_gain", "_loss"},
     "rsi_24": {"_delta", "_gain", "_loss"},
+    "cci_5": {"_tp"},
+    "cci_14": {"_tp"},
+    "cci_20": {"_tp"},
 }
 
 # compute_indicators 可产出的全部指标/临时列 (needed=None 时即为此全集, 行为不变)
@@ -348,6 +356,7 @@ _ALL_INDICATOR_COLS: frozenset[str] = frozenset({
     "momentum_5d", "momentum_10d", "momentum_20d", "momentum_30d", "momentum_60d",
     "change_pct", "change_amount", "amplitude", "_daily_pct", "annual_vol_20d",
     "rsi_6", "rsi_14", "rsi_24",
+    "_tp", "cci_5", "cci_14", "cci_20",
 })
 
 
@@ -579,6 +588,30 @@ def compute_indicators(
                              )).alias(f"rsi_{n}"),
             )
 
+    # Pass 5b: CCI 顺势指标 (n=5,14,20)
+    # TP = (H + L + C) / 3
+    # MA(n) = TP 的 n 日简单均线; MAD(n) = 最近 n 根 |TP_i - MA(n)| 的均值
+    # (同花顺/通达信口径: 固定用当期 MA, 而非每根各自的历史 MA)
+    # CCI(n) = (TP - MA) / (0.015 * MAD); MAD=0 时用 1e-12 防除零
+    if want & {"cci_5", "cci_14", "cci_20"}:
+        from functools import reduce as _reduce
+        df = df.with_columns(
+            ((pl.col("high") + pl.col("low") + pl.col("close")) / 3.0).alias("_tp"),
+        )
+        for n in (5, 14, 20):
+            if f"cci_{n}" not in want:
+                continue
+            ma = pl.col("_tp").rolling_mean(n).over("symbol")
+            mad = _reduce(
+                lambda a, b: a + b,
+                [(pl.col("_tp").shift(i).over("symbol") - ma).abs() for i in range(n)],
+            ) / n
+            df = df.with_columns(
+                ((pl.col("_tp") - ma) /
+                 (0.015 * pl.when(mad == 0).then(1e-12).otherwise(mad)))
+                .alias(f"cci_{n}"),
+            )
+
     # Pass 6: 换手率 (需要 float_shares, 后续在 compute_all 中 JOIN instruments 后补充)
 
     # 清理临时列 (只丢弃实际存在的临时列)
@@ -587,7 +620,7 @@ def compute_indicators(
                   "_delta", "_gain", "_loss",
                   "_rsi_avg_gain_6", "_rsi_avg_loss_6",
                   "_rsi_avg_gain_14", "_rsi_avg_loss_14",
-                  "_rsi_avg_gain_24", "_rsi_avg_loss_24"]
+                  "_rsi_avg_gain_24", "_rsi_avg_loss_24", "_tp"]
     df = df.drop([c for c in _temp_cols if c in df.columns])
 
     _elapsed = (_time.perf_counter() - _t0) * 1000
@@ -2274,6 +2307,26 @@ def compute_enriched_today(
         (tr / 14 + pl.col("atr_14") * 13 / 14).alias("atr_14"),
     )
 
+    # ---- CCI (递推, n=5,14,20) ----
+    # 历史 TP 序列 tail(n-1) + 今日 TP 组成 n 根窗口；MAD 用当期窗口均值口径
+    # (与 compute_indicators 历史路径一致)。无历史状态 (null) 时结果为 null,
+    # 历史不足由下方 min_history_bars 按窗口内实际根数置空。
+    if "_cci_tp_hist" in df.columns:
+        today_tp = (pl.col("high") + pl.col("low") + pl.col("close")) / 3.0
+        df = df.with_columns(today_tp.alias("_cci_today_tp"))
+        for n in (5, 14, 20):
+            window = pl.concat_list([
+                pl.col("_cci_tp_hist").list.tail(n - 1),
+                pl.col("_cci_today_tp"),
+            ])
+            ma = window.list.mean()
+            mad = window.list.eval((pl.element() - pl.element().mean()).abs()).list.mean()
+            df = df.with_columns(
+                ((pl.col("_cci_today_tp") - ma) /
+                 (0.015 * pl.when(mad == 0).then(1e-12).otherwise(mad)))
+                .alias(f"cci_{n}"),
+            )
+
     # ---- RSI (递推, n=6,14,24) ----
     delta = pl.col("close") - pl.col("prev_close")
     gain = pl.when(delta > 0).then(delta).otherwise(0.0)
@@ -2358,6 +2411,7 @@ def compute_enriched_today(
         "momentum_3d": 3, "momentum_5d": 5, "momentum_10d": 10,
         "momentum_20d": 20, "momentum_30d": 30, "momentum_60d": 60,
         "annual_vol_20d": 20,
+        "cci_5": 5, "cci_14": 14, "cci_20": 20,
     }
     if "_window_len" in df.columns:
         df = df.with_columns([
@@ -2402,6 +2456,7 @@ def compute_enriched_today(
         "_vol_19d_pct_sum", "_vol_19d_pct_sq_sum",
         "_prev_consec_up", "_prev_consec_down",
         "_has_history_state",
+        "_cci_tp_hist", "_cci_today_tp",
     ]
     df = df.drop([c for c in drop_cols if c in df.columns])
 

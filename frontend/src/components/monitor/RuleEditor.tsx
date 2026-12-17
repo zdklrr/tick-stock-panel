@@ -23,6 +23,35 @@ interface Props {
   onSaved?: () => void
 }
 
+/**
+ * 可输入负数的数字框。移动端 type=number 无法直接敲负号, 且受控 parseFloat('-')=NaN
+ * 会把刚输入的负号吞掉, 导致 -100 这类阈值写不进去。改用文本输入 + inputMode=decimal,
+ * 本地保留 '-' / '-.' 等中间态, 只有合法数字才回传, 失焦后回落到正式值。
+ */
+function SignedNumberInput({ value, onChange, className }: {
+  value: number | null | undefined
+  onChange: (v: number) => void
+  className?: string
+}) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const display = draft !== null ? draft : String(value ?? 0)
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      value={display}
+      onChange={e => {
+        const raw = e.target.value
+        setDraft(raw)
+        const n = Number(raw)
+        if (raw.trim() !== '' && Number.isFinite(n)) onChange(n)
+      }}
+      onBlur={() => setDraft(null)}
+      className={className}
+    />
+  )
+}
+
 const TYPE_DEFAULT_NAME: Record<string, string> = {
   signal: '信号监控', price: '价格监控', market: '市场异动监控', strategy: '策略监控', sector: '板块监控', abnormal: '异动监控', volume_delta: '轮询放量监控',
 }
@@ -528,7 +557,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
                     <select value={c.op} onChange={e => updateCond(realIdx, { op: e.target.value })} className="w-12 h-7 px-1 rounded bg-base border border-border text-[11px] font-mono text-foreground text-center focus:outline-none focus:border-accent/50">
                       {operators.map(op => <option key={op} value={op}>{op}</option>)}
                     </select>
-                    <input type="number" value={c.value ?? 0} onChange={e => updateCond(realIdx, { value: parseFloat(e.target.value) })} step="any" className="w-24 h-7 px-1.5 rounded bg-base border border-border text-[11px] font-mono text-foreground text-center focus:outline-none focus:border-accent/50" />
+                    <SignedNumberInput value={c.value} onChange={v => updateCond(realIdx, { value: v })} className="w-24 h-7 px-1.5 rounded bg-base border border-border text-[11px] font-mono text-foreground text-center focus:outline-none focus:border-accent/50" />
                     <button onClick={() => removeCond(realIdx)} className="p-1 rounded text-muted hover:text-danger hover:bg-danger/10 cursor-pointer">
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -1316,7 +1345,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
                     <select value={c.op} onChange={e => updateCond(realIdx, { op: e.target.value })} className="w-12 h-7 px-1 rounded bg-base border border-border text-[11px] font-mono text-foreground text-center focus:outline-none focus:border-accent/50">
                       {operators.map(op => <option key={op} value={op}>{op}</option>)}
                     </select>
-                    <input type="number" value={c.value ?? 0} onChange={e => updateCond(realIdx, { value: parseFloat(e.target.value) })} step="any" className="w-24 h-7 px-1.5 rounded bg-base border border-border text-[11px] font-mono text-foreground text-center focus:outline-none focus:border-accent/50" />
+                    <SignedNumberInput value={c.value} onChange={v => updateCond(realIdx, { value: v })} className="w-24 h-7 px-1.5 rounded bg-base border border-border text-[11px] font-mono text-foreground text-center focus:outline-none focus:border-accent/50" />
                     <button onClick={() => removeCond(realIdx)} className="p-1 rounded text-muted hover:text-danger hover:bg-danger/10 cursor-pointer">
                       <X className="h-3 w-3" />
                     </button>

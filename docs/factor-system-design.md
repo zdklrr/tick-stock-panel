@@ -132,6 +132,7 @@ factor_value_exprs(available_cols) -> dict[str, pl.Expr | None]
 | ma5..60_bias（5个） | 均线偏离 | virtual | {close, maN} | 全局 | high |
 | ema5..60_bias（5个） | 均线偏离 | virtual | {close, emaN} | 全局 | high |
 | rsi_6 / rsi_14 / rsi_24 | 超买超卖 | base | — | 全局 | 待标定 |
+| cci_5 / cci_14 / cci_20 | 顺势指标 (CCI) | base | — | 全局 | 待标定 |
 | macd_hist | 趋势 | base | — | 全局 | 待标定 |
 | macd_dif_pct / macd_dea_pct / macd_hist_pct | 趋势 | virtual | {close, macd_dif/dea/hist} | 全局 | high |
 | kdj_k / kdj_d / kdj_j | 趋势 | base | — | 全局 | 待标定 |

@@ -165,6 +165,7 @@ def _live_state() -> pl.DataFrame:
         "_rsi_avg_loss_14": [0.01],
         "_rsi_avg_gain_24": [0.01],
         "_rsi_avg_loss_24": [0.01],
+        "_cci_tp_hist": pl.Series([[10.0] * 19], dtype=pl.List(pl.Float64)),
     })
 
 
@@ -226,7 +227,7 @@ def test_realtime_enriched_keeps_rows_without_history_and_limits_technical_field
         column
         for category in (
             "ma", "ema", "macd", "boll", "kdj", "atr", "volume",
-            "extremes", "momentum", "volatility", "rsi",
+            "extremes", "momentum", "volatility", "rsi", "cci",
         )
         for column in ENRICHED_COLUMNS_BY_CATEGORY[category]
     }
