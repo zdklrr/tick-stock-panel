@@ -19,6 +19,7 @@ import * as echarts from 'echarts'
 import { Banknote, CalendarClock, ChevronDown, ChevronUp, CircleDollarSign, GitCompare, History, ListChecks, Pause, PieChart, Play, Plus, RefreshCw, RotateCcw, Settings, ShieldAlert, SlidersHorizontal, Trash2, TrendingUp, Wallet, X, Zap } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import { api, type PaperClosedToday, type PaperCompareRow, type PaperFill, type PaperHolding, type PaperOrder, type PaperOrderDetail, type PaperRound } from '@/lib/api'
+import { PaperQueuePushSettings } from './PaperQueuePushSettings'
 import { QK } from '@/lib/queryKeys'
 import { selectableStrategies, strategyOptionLabel } from '@/lib/strategyLibrary'
 import { useQuoteStatus } from '@/lib/useSharedQueries'
@@ -1838,6 +1839,7 @@ function SortTh({ label, sortKey, sort, onSort, align = 'left', title }: {
 function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
   const [createOpen, setCreateOpen] = useState(false)
   const [baseOpen, setBaseOpen] = useState(false)
+  const [queuePushOpen, setQueuePushOpen] = useState(false)
   const [expanded, setExpanded] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<PaperCompareRow | null>(null)
   // 多选批量操作 (启动/停止/删除): 用 Set 存账户 id, 换排序不影响选中
@@ -1943,6 +1945,14 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
             >
               <SlidersHorizontal className="h-3 w-3" />
               基础配置
+            </button>
+            <button
+              onClick={() => setQueuePushOpen(true)}
+              className="flex items-center gap-1 rounded-btn border border-border px-2 py-1 text-[11px] text-muted transition-colors hover:border-accent/40 hover:text-accent"
+              title="涨跌停排队状态变化的微信推送: 账户白名单 / 事件 / 渠道"
+            >
+              <Zap className="h-3 w-3" />
+              排队推送
             </button>
             <button
               onClick={() => cmpQ.refetch()}
@@ -2210,6 +2220,7 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
       </div>
       {createOpen && <BatchCreateModal onClose={() => setCreateOpen(false)} onCreated={() => setCreateOpen(false)} />}
       {baseOpen && <BaseDefaultsModal onClose={() => setBaseOpen(false)} />}
+      {queuePushOpen && <PaperQueuePushSettings onClose={() => setQueuePushOpen(false)} />}
       {deleting && (
         <DeleteAccountModal
           acc={deleting.account}

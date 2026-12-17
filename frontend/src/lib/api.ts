@@ -3294,6 +3294,8 @@ export interface Preferences {
   minute_intraday_refresh: boolean
   minute_intraday_refresh_interval: number
   monitor_ext_fields: { concept: MonitorExtFieldItem | null; industry: MonitorExtFieldItem | null }
+  /** 模拟盘涨跌停排队状态变化的微信推送偏好 (accounts 存账户 id, 也支持 display name; events/channels 见后端契约) */
+  paper_queue_push?: { enabled: boolean; accounts: string[]; events: string[]; channels: string[] }
 }
 
 export interface EmailSmtpConfig {
@@ -4041,6 +4043,12 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ channels }),
     }),
+  /** 模拟盘涨跌停排队状态变化推送偏好 (账户 id/名称白名单 + 事件 + 渠道) */
+  updatePaperQueuePush: (cfg: { enabled: boolean; accounts: string[]; events: string[]; channels: string[] }) =>
+    request<{ paper_queue_push: { enabled: boolean; accounts: string[]; events: string[]; channels: string[] } }>(
+      '/api/settings/preferences/paper-queue-push',
+      { method: 'PUT', body: JSON.stringify(cfg) },
+    ),
   updatePipelineSchedule: (hour: number, minute: number) =>
     request<{ hour: number; minute: number }>('/api/settings/preferences/pipeline-schedule', {
       method: 'PUT',

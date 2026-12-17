@@ -1494,6 +1494,88 @@ def set_webhook_default_channels(channels: list[str]) -> list[str]:
     return cleaned
 
 
+# 模拟盘排队推送: 事件全集与默认配置。存账户 id / display name, 不校验账户是否存在
+# (账户可能后建), 匹配时两边都 strip。
+_PAPER_QUEUE_PUSH_EVENTS = ("fill", "queued", "queue_filled", "expired")
+_PAPER_QUEUE_PUSH_DEFAULTS = {
+    "enabled": True,
+    "accounts": ["arena_5553191dac"],
+    "events": list(_PAPER_QUEUE_PUSH_EVENTS),
+    "channels": ["pushplus"],
+}
+
+
+def _clean_paper_queue_push_list(values: object, allowed: set[str] | tuple[str, ...] | None = None) -> list[str]:
+    """去空、strip、去重、保序; allowed 非空时同时按白名单过滤 (cap)。"""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    if not isinstance(values, (list, tuple)):
+        return cleaned
+    for item in values:
+        if not isinstance(item, str):
+            continue
+        value = item.strip()
+        if not value or value in seen:
+            continue
+        if allowed is not None and value not in allowed:
+            continue
+        seen.add(value)
+        cleaned.append(value)
+    return cleaned
+
+
+def get_paper_queue_push_config() -> dict:
+    """模拟盘排队状态变化的推送偏好 (默认只推「游资·低位补涨」的 PushPlus)。
+
+    老数据缺键时逐键回退默认值; 存在的 list 按白名单过滤去重保序, accounts 不校验
+    账户是否存在 (id / display name 均可)。
+    """
+    d = load()
+    return {
+        "enabled": bool(d.get("paper_queue_push_enabled", _PAPER_QUEUE_PUSH_DEFAULTS["enabled"])),
+        "accounts": _clean_paper_queue_push_list(
+            d.get("paper_queue_push_accounts", _PAPER_QUEUE_PUSH_DEFAULTS["accounts"])
+        ),
+        "events": _clean_paper_queue_push_list(
+            d.get("paper_queue_push_events", _PAPER_QUEUE_PUSH_DEFAULTS["events"]),
+            _PAPER_QUEUE_PUSH_EVENTS,
+        ),
+        "channels": _clean_paper_queue_push_list(
+            d.get("paper_queue_push_channels", _PAPER_QUEUE_PUSH_DEFAULTS["channels"]),
+            PUSH_CHANNELS,
+        ),
+    }
+
+
+def set_paper_queue_push_config(cfg: dict) -> dict:
+    """保存模拟盘排队推送偏好。只接受四键, 逐项清洗; 返回清洗后的完整配置。"""
+    base = get_paper_queue_push_config()
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cleaned = {
+        "enabled": bool(cfg["enabled"]) if "enabled" in cfg else base["enabled"],
+        "accounts": _clean_paper_queue_push_list(cfg["accounts"]) if "accounts" in cfg else base["accounts"],
+        "events": _clean_paper_queue_push_list(cfg["events"], _PAPER_QUEUE_PUSH_EVENTS) if "events" in cfg else base["events"],
+        "channels": _clean_paper_queue_push_list(cfg["channels"], PUSH_CHANNELS) if "channels" in cfg else base["channels"],
+    }
+    save({
+        "paper_queue_push_enabled": cleaned["enabled"],
+        "paper_queue_push_accounts": cleaned["accounts"],
+        "paper_queue_push_events": cleaned["events"],
+        "paper_queue_push_channels": cleaned["channels"],
+    })
+    return cleaned
+
+
+def account_matches_paper_queue_push(account_id: str, account_name: str = "", cfg: dict | None = None) -> bool:
+    """账户 id 或显示名是否命中排队推送账户清单 (accounts 为空则不推任何账户)。"""
+    config = get_paper_queue_push_config() if cfg is None else cfg
+    targets = set(_clean_paper_queue_push_list(config.get("accounts") if isinstance(config, dict) else None))
+    if not targets:
+        return False
+    return str(account_id or "").strip() in targets or str(account_name or "").strip() in targets
+
+
 def get_screener_auto_run() -> bool:
     """策略页进入时是否自动运行所有策略 (获取命中数)。默认开。"""
     return load().get("screener_auto_run", True)

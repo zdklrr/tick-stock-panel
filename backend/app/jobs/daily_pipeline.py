@@ -1382,8 +1382,34 @@ def settle_paper(
                         data_dir, day_s, account_id=acc_id))
             if events:
                 alert_store.append_many(data_dir, events)
+                # v0.3.111: 盘后结算成交(含涨跌停排队成交 queue_filled)补推送。
+                # 盘中钩子覆盖不到 next_open/close 单的盘后入账, 这里按排队偏好
+                # 过滤账户/事件/渠道后投递 (默认只推「游资·低位补涨」+ PushPlus)。
+                try:
+                    from app.services.quote_service import push_paper_queue_events
+                    push_paper_queue_events(events)
+                except Exception as e2:  # noqa: BLE001
+                    logger.warning("模拟盘结算成交推送失败: %s", e2)
         except Exception as e:  # noqa: BLE001
             logger.warning("模拟盘结算成交留痕失败: %s", e)
+
+    # v0.3.111: 盘后排队状态扫描补推 —— 收盘时全天封死的 expired 单在这个时点
+    # 才确定; 盘中钩子未必扫到 (收盘后不再轮询)。只扫白名单账户, 标记幂等。
+    try:
+        from app.services import preferences as _pq_prefs
+        _pq_cfg = _pq_prefs.get_paper_queue_push_config()
+        if _pq_cfg.get("enabled"):
+            from app.services.quote_service import push_paper_queue_events
+            for _day_s in totals["days"]:
+                _queue_evs: list[dict] = []
+                for _acc in account_ids:
+                    if _pq_prefs.account_matches_paper_queue_push(_acc, "", _pq_cfg):
+                        _queue_evs.extend(paper_trading.board_queue_events(
+                            data_dir, _acc, _day_s))
+                if _queue_evs:
+                    push_paper_queue_events(_queue_evs, cfg=_pq_cfg)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("模拟盘盘后排队状态扫描失败: %s", e)
     return totals
 
 

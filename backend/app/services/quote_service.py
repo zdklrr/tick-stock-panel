@@ -51,6 +51,14 @@ SOURCE_LABELS = {
     "paper": "模拟盘", "risk": "风险提示",
 }
 
+# 模拟盘排队事件类型 → 推送标题 (与 preferences.paper_queue_push_events 对齐)。
+_PAPER_QUEUE_TITLES = {
+    "fill": "模拟盘成交",
+    "queued": "模拟盘排队提醒",
+    "queue_filled": "模拟盘排队成交",
+    "expired": "模拟盘排队作废",
+}
+
 # final 定版确认容差: 快照时间戳允许早于边界 5s 内 (供应商时间戳精度不一)
 _FINAL_CONFIRM_SLACK_MS = 5_000
 
@@ -94,6 +102,101 @@ def shutdown_delivery_executors() -> None:
     """
     _WEBHOOK_EXECUTOR.shutdown(wait=False, cancel_futures=True)
     _SYSNOTIFY_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+
+
+def push_paper_queue_events(events: list[dict], cfg: dict | None = None) -> int:
+    """按 paper_queue_push 偏好把模拟盘成交/排队事件投递到已配置渠道。
+
+    模块级函数: 盘中轮询 (QuoteService) 与盘后结算管道 (daily_pipeline) 共用同一
+    过滤与投递口径。cfg=None 时内部读取偏好; 传入则复用调用方已读到的配置
+    (盘中钩子每轮已读一次, 避免重复 load preferences.json)。返回提交条数。
+    失败全部静默 (webhook_adapter 记 WARNING), 不影响主流程。
+    """
+    try:
+        from app import secrets_store
+        from app.services import preferences, webhook_adapter
+
+        if cfg is None:
+            cfg = preferences.get_paper_queue_push_config()
+        if not cfg.get("enabled", True):
+            return 0
+        wanted_events = set(cfg.get("events") or [])
+        wanted_channels = set(cfg.get("channels") or [])
+        if not wanted_channels:
+            return 0
+
+        feishu_url = preferences.get_feishu_webhook_url()
+        feishu_secret = preferences.get_feishu_webhook_secret()
+        wecom_url = preferences.get_wecom_webhook_url()
+        custom_url = preferences.get_custom_webhook_url()
+        custom_secret = secrets_store.get_custom_webhook_secret()
+        dingtalk_url = preferences.get_dingtalk_webhook_url()
+        dingtalk_secret = preferences.get_dingtalk_webhook_secret()
+        telegram_token = preferences.get_telegram_bot_token()
+        telegram_chat = preferences.get_telegram_chat_id()
+        pushplus_token = preferences.get_pushplus_token()
+        qqbot_endpoint = preferences.get_qqbot_endpoint()
+        qqbot_target = preferences.get_qqbot_target_id()
+        if not any((
+            feishu_url, wecom_url, custom_url, dingtalk_url,
+            telegram_token and telegram_chat, pushplus_token,
+            qqbot_endpoint and qqbot_target,
+        )):
+            return 0
+
+        enqueued = 0
+        for ev in events:
+            pet = ev.get("paper_event_type") or "fill"
+            is_paper = ev.get("source", "paper") == "paper"
+            if is_paper:
+                if not preferences.account_matches_paper_queue_push(
+                        str(ev.get("account_id") or ""),
+                        str(ev.get("account_name") or ""), cfg):
+                    continue
+                if pet not in wanted_events:
+                    continue
+            title = _PAPER_QUEUE_TITLES.get(pet, "模拟盘")
+            body = f"{ev.get('symbol', '')} {ev.get('message', '')}".strip()
+            if feishu_url and "feishu" in wanted_channels:
+                _WEBHOOK_EXECUTOR.submit(
+                    webhook_adapter.send_feishu, feishu_url, title, body, feishu_secret)
+                enqueued += 1
+            if wecom_url and "wecom" in wanted_channels:
+                _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_wecom, wecom_url, title, body)
+                enqueued += 1
+            if custom_url and "custom" in wanted_channels:
+                _WEBHOOK_EXECUTOR.submit(
+                    webhook_adapter.send_custom, custom_url, title, body, "paper_fill", ev, custom_secret)
+                enqueued += 1
+            if dingtalk_url and "dingtalk" in wanted_channels:
+                _WEBHOOK_EXECUTOR.submit(
+                    webhook_adapter.send_dingtalk, dingtalk_url, title, body, dingtalk_secret)
+                enqueued += 1
+            if telegram_token and telegram_chat and "telegram" in wanted_channels:
+                _WEBHOOK_EXECUTOR.submit(
+                    webhook_adapter.send_telegram, telegram_token, telegram_chat, title, body)
+                enqueued += 1
+            if pushplus_token and "pushplus" in wanted_channels:
+                _WEBHOOK_EXECUTOR.submit(
+                    webhook_adapter.send_pushplus, pushplus_token, title, body)
+                enqueued += 1
+            if qqbot_endpoint and qqbot_target and "qqbot" in wanted_channels:
+                _WEBHOOK_EXECUTOR.submit(
+                    webhook_adapter.send_qqbot,
+                    qqbot_endpoint,
+                    preferences.get_qqbot_token(),
+                    preferences.get_qqbot_target_type(),
+                    qqbot_target,
+                    title,
+                    body,
+                )
+                enqueued += 1
+        if enqueued:
+            logger.info("模拟盘 Webhook 已提交 %d 条 (按排队偏好过滤账户/事件/渠道)", enqueued)
+        return enqueued
+    except Exception as e:  # noqa: BLE001
+        logger.warning("模拟盘 Webhook 提交异常 (不影响主流程): %s", e)
+        return 0
 
 
 def _deliver_system_notify(title: str, body: str) -> None:
@@ -1701,6 +1804,13 @@ class QuoteService:
                     except Exception as e:  # noqa: BLE001
                         logger.debug("模拟盘 name_map 构建失败 (不影响推送): %s", e)
                         paper_name_map = {}
+                    # 涨跌停排队状态扫描 (v0.3.111): 只扫排队推送白名单账户。
+                    # 幂等由 order 上的 queue_push_* 标记保证, 每轮重复扫描不会重复产出。
+                    try:
+                        from app.services import preferences as _pq_prefs
+                        _pq_cfg = _pq_prefs.get_paper_queue_push_config()
+                    except Exception:  # noqa: BLE001 — 偏好读取失败就跳过排队扫描
+                        _pq_cfg = {"enabled": False}
                     for acc_id in paper_trading.list_account_ids(data_dir):
                         acc = paper_trading.get_account(data_dir, acc_id) or {}
                         acc_name = str(acc.get("name") or acc_id)
@@ -1715,6 +1825,15 @@ class QuoteService:
                             logger.warning("交易计划触发失败 account=%s: %s", acc_id, e)
                         paper_events.extend(
                             paper_trading.evaluate_intraday(data_dir, snapshot, account_id=acc_id))
+                        # 涨跌停排队状态: queued(首次排队) / expired(全天封死作废) 走同一推送管道。
+                        # 只扫白名单账户, 且偏好开启时; 函数内部按 order 标记幂等去重。
+                        if _pq_cfg.get("enabled") and _pq_prefs.account_matches_paper_queue_push(
+                                acc_id, acc_name, _pq_cfg):
+                            try:
+                                paper_events.extend(
+                                    paper_trading.board_queue_events(data_dir, acc_id, cn_today()))
+                            except Exception as e:  # noqa: BLE001
+                                logger.debug("涨跌停排队扫描失败 account=%s: %s", acc_id, e)
                         feed = rule_events + paper_watch_events
                         if feed:
                             created = paper_auto.on_rule_events(data_dir, feed, account_id=acc_id)
@@ -2116,75 +2235,12 @@ class QuoteService:
             logger.warning("Webhook 提交异常 (不影响告警主流程): %s", e)
 
     def _maybe_send_paper_webhook(self, events: list[dict]) -> None:
-        """模拟盘成交 → 已配置的飞书/企业微信/自定义 Webhook (异步投递, 失败静默)。
+        """模拟盘成交/涨跌停排队事件 → 已配置渠道 (异步投递, 失败静默)。
 
-        与监控规则的按规则勾选不同: 成交事件无规则载体, 渠道地址已配置即投递。
-        模拟盘成交低频 (手动 + cooldown 规则), 刷屏风险低。
+        投递口径集中在模块级 push_paper_queue_events(), 供盘中钩子与盘后结算
+        管道共用。此处保留实例方法以兼容既有调用点 (risk_alert 等)。
         """
-        try:
-            from app import secrets_store
-            from app.services import preferences, webhook_adapter
-
-            feishu_url = preferences.get_feishu_webhook_url()
-            feishu_secret = preferences.get_feishu_webhook_secret()
-            wecom_url = preferences.get_wecom_webhook_url()
-            custom_url = preferences.get_custom_webhook_url()
-            custom_secret = secrets_store.get_custom_webhook_secret()
-            dingtalk_url = preferences.get_dingtalk_webhook_url()
-            dingtalk_secret = preferences.get_dingtalk_webhook_secret()
-            telegram_token = preferences.get_telegram_bot_token()
-            telegram_chat = preferences.get_telegram_chat_id()
-            pushplus_token = preferences.get_pushplus_token()
-            qqbot_endpoint = preferences.get_qqbot_endpoint()
-            qqbot_target = preferences.get_qqbot_target_id()
-            if not any((
-                feishu_url, wecom_url, custom_url, dingtalk_url,
-                telegram_token and telegram_chat, pushplus_token,
-                qqbot_endpoint and qqbot_target,
-            )):
-                return
-
-            enqueued = 0
-            for ev in events:
-                body = f"{ev.get('symbol', '')} {ev.get('message', '')}".strip()
-                if feishu_url:
-                    _WEBHOOK_EXECUTOR.submit(
-                        webhook_adapter.send_feishu, feishu_url, "模拟盘成交", body, feishu_secret)
-                    enqueued += 1
-                if wecom_url:
-                    _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_wecom, wecom_url, "模拟盘成交", body)
-                    enqueued += 1
-                if custom_url:
-                    _WEBHOOK_EXECUTOR.submit(
-                        webhook_adapter.send_custom, custom_url, "模拟盘成交", body, "paper_fill", ev, custom_secret)
-                    enqueued += 1
-                if dingtalk_url:
-                    _WEBHOOK_EXECUTOR.submit(
-                        webhook_adapter.send_dingtalk, dingtalk_url, "模拟盘成交", body, dingtalk_secret)
-                    enqueued += 1
-                if telegram_token and telegram_chat:
-                    _WEBHOOK_EXECUTOR.submit(
-                        webhook_adapter.send_telegram, telegram_token, telegram_chat, "模拟盘成交", body)
-                    enqueued += 1
-                if pushplus_token:
-                    _WEBHOOK_EXECUTOR.submit(
-                        webhook_adapter.send_pushplus, pushplus_token, "模拟盘成交", body)
-                    enqueued += 1
-                if qqbot_endpoint and qqbot_target:
-                    _WEBHOOK_EXECUTOR.submit(
-                        webhook_adapter.send_qqbot,
-                        qqbot_endpoint,
-                        preferences.get_qqbot_token(),
-                        preferences.get_qqbot_target_type(),
-                        qqbot_target,
-                        "模拟盘成交",
-                        body,
-                    )
-                    enqueued += 1
-            if enqueued:
-                logger.info("模拟盘 Webhook 已提交 %d 条 (异步投递, 失败记 WARNING)", enqueued)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("模拟盘 Webhook 提交异常 (不影响主流程): %s", e)
+        push_paper_queue_events(events)
 
     def _maybe_send_system_notifications(self, all_alerts: list[dict]) -> None:
         """把告警转发到操作系统通知中心 (由 preferences 开关控制)。

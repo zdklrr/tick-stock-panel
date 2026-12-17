@@ -703,6 +703,7 @@ def get_preferences() -> dict:
         "qqbot_target_id": preferences.get_qqbot_target_id(),
         "webhook_enabled_default": preferences.get_webhook_enabled_default(),
         "webhook_default_channels": preferences.get_webhook_default_channels(),
+        "paper_queue_push": preferences.get_paper_queue_push_config(),
         "minute_intraday_refresh": preferences.get_minute_intraday_refresh(),
         "minute_intraday_refresh_interval": preferences.get_minute_intraday_refresh_interval(),
         "monitor_ext_fields": preferences.get_monitor_ext_fields(),
@@ -1731,6 +1732,23 @@ def update_pushplus(req: PushplusPrefsIn) -> dict:
 
     saved = preferences.set_pushplus_token((req.token or "").strip())
     return {"pushplus_token": saved}
+
+
+class PaperQueuePushPrefsIn(BaseModel):
+    enabled: bool | None = None
+    accounts: list[str] | None = None
+    events: list[str] | None = None
+    channels: list[str] | None = None
+
+
+@router.put("/preferences/paper-queue-push")
+def update_paper_queue_push(req: PaperQueuePushPrefsIn) -> dict:
+    """模拟盘涨跌停排队状态变化的微信推送偏好。"""
+    from app.services import preferences
+
+    cfg = req.model_dump(exclude_none=True)
+    saved = preferences.set_paper_queue_push_config(cfg)
+    return {"paper_queue_push": saved}
 
 
 class QqbotPrefsIn(BaseModel):

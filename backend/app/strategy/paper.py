@@ -1585,7 +1585,70 @@ def _fill_event(fill: dict, account_id: str, account_name: str = "") -> dict:
         "account_id": account_id,
         "account_name": acc_label or account_id,
         "message": message,
+        "paper_event_type": "queue_filled" if fill.get("board_filled") and fill.get("queued_at") else "fill",
     }
+
+
+def board_queue_events(data_dir: Path, account_id: str, day: str) -> list[dict]:
+    """扫描账户当日订单, 产出尚未推送过的涨跌停排队状态事件 (幂等)。
+
+    事件 A: 有当日 board_queued_at 且未标记 -> queued; 写 queue_push_queued。
+    事件 B: 当日排队单 status=expired 且未标记 -> expired; 写 queue_push_expired。
+    排队成交 (queue_filled) 不在本函数产出, 由 _fill_event 覆盖。
+    去重标记写在订单上并 save_order 落盘, 所以重复扫描不会重复推送。
+    """
+    events: list[dict] = []
+    with PAPER_LOCK:
+        acc = get_account(data_dir, account_id)
+        if acc is None or acc.get("status") != "active":
+            return events
+        acc_name = str(acc.get("name") or "").strip() or account_id
+        now_ms = int(datetime.now().timestamp() * 1000)
+        for order in load_orders(data_dir, account_id):
+            queued_at = str(order.get("board_queued_at") or "").strip()
+            if not queued_at or queued_at[:10] != day:
+                continue
+            symbol = str(order.get("symbol") or "")
+            order_name = str(order.get("name") or "").strip()
+
+            if not order.get("queue_push_queued"):
+                order["queue_push_queued"] = True
+                save_order(data_dir, order, account_id)
+                events.append({
+                    "source": "paper",
+                    "type": "queued",
+                    "severity": "info",
+                    "ts": now_ms,
+                    "symbol": symbol,
+                    "name": order_name,
+                    "side": str(order.get("side") or "buy"),
+                    "qty": int(order.get("qty") or 0),
+                    "price": float(order["fill_price"]) if order.get("fill_price") is not None else None,
+                    "account_id": account_id,
+                    "account_name": acc_name,
+                    "message": f"[{acc_name}] {symbol} 涨停排队买入中（{queued_at[11:16]} 起）",
+                    "paper_event_type": "queued",
+                })
+
+            if order.get("status") == "expired" and not order.get("queue_push_expired"):
+                order["queue_push_expired"] = True
+                save_order(data_dir, order, account_id)
+                events.append({
+                    "source": "paper",
+                    "type": "expired",
+                    "severity": "info",
+                    "ts": now_ms,
+                    "symbol": symbol,
+                    "name": order_name,
+                    "side": str(order.get("side") or "buy"),
+                    "qty": int(order.get("qty") or 0),
+                    "price": float(order["fill_price"]) if order.get("fill_price") is not None else None,
+                    "account_id": account_id,
+                    "account_name": acc_name,
+                    "message": f"[{acc_name}] {symbol} 全天封死未开板，排队作废",
+                    "paper_event_type": "expired",
+                })
+    return events
 
 
 def evaluate_intraday(data_dir: Path, snapshot: dict[str, float], account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
